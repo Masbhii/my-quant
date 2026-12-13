@@ -101,3 +101,34 @@ def test_random_pair_baseline_deterministic() -> None:
     b1 = random_pair_baseline(panel, 42, cfg, n_reps=25, seed=7)
     b2 = random_pair_baseline(panel, 42, cfg, n_reps=25, seed=7)
     assert b1 == b2
+
+
+def test_xs_top_k_basket_weights_and_conservation() -> None:
+    """Top-3 / Bottom-3 on a 12-coin panel keeps +0.5 long / -0.5 short and conserves equity."""
+    rng = np.random.default_rng(29)
+    step = 4 * HOUR_MS
+    t0 = 1_736_121_600_000
+    coins = tuple(f"C{i}" for i in range(12))
+    bars_map = {}
+    for ci, coin in enumerate(coins):
+        c = (50.0 + 10.0 * ci) * np.exp(np.cumsum(rng.normal(0.0, 0.015, 220)))
+        o = np.concatenate([[50.0 + 10.0 * ci], c[:-1]])
+        bars_map[coin] = make_bars(
+            list(zip(o, np.maximum(o, c) * 1.005, np.minimum(o, c) * 0.995, c, strict=True)),
+            t0=t0,
+            step=step,
+        )
+    panel = align_bars(bars_map, coins)
+    w = compute_xs_targets(panel, lookback_bars=42, direction=1, top_k=3)
+    valid_cols = np.where(~np.isnan(w[0]))[0]
+    assert len(valid_cols) >= 3
+    for col in valid_cols:
+        assert int((w[:, col] > 0).sum()) == 3
+        assert int((w[:, col] < 0).sum()) == 3
+        assert float(w[w[:, col] > 0, col].sum()) == pytest.approx(0.5)
+        assert float(w[w[:, col] < 0, col].sum()) == pytest.approx(-0.5)
+
+    cfg = XsConfig(equity0=200.0, sz_decimals=(2,) * 12)
+    res = run_xs_backtest(panel, w, cfg)
+    net = res.gross_pnl - res.total_fees - res.total_slippage - res.total_funding
+    assert (res.equity[-1] - cfg.equity0) == pytest.approx(net, abs=1e-9)

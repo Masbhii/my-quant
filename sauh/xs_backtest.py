@@ -85,21 +85,23 @@ def compute_xs_targets(
     lookback_bars: int,
     direction: int = 1,
     rebal_mask: np.ndarray | None = None,
+    top_k: int = 1,
 ) -> np.ndarray:
-    """Compute target weights `(C, T)` in `{-0.5, 0.0, +0.5}` applied at bar `i` OPEN.
+    """Compute target weights `(C, T)` summing to `+0.5` long and `-0.5` short at bar `i` OPEN.
 
     Strictly causal (D2): bar `i` open ranking uses `close[i - 1] / close[i - 1 - L] - 1`.
-    `direction = +1` for momentum (long top-1, short bottom-1); `-1` for reversal.
+    `direction = +1` for momentum (long top-K, short bottom-K); `-1` for reversal.
     """
     if direction not in (1, -1):
         raise ValueError("direction must be +1 (momentum) or -1 (reversal)")
     if lookback_bars <= 0:
         raise ValueError("lookback_bars must be positive")
     n_c, n_t = panel.n_coins, panel.n_bars
-    if n_c < 2:
-        raise ValueError("need at least 2 coins for cross-sectional ranking")
+    if top_k < 1 or 2 * top_k > n_c:
+        raise ValueError(f"need 1 <= top_k <= n_coins // 2; got top_k={top_k}, n_coins={n_c}")
     mask = monday_rebalance_mask(panel.t) if rebal_mask is None else rebal_mask
     weights = np.full((n_c, n_t), np.nan, dtype=np.float64)
+    leg_w = 0.5 / top_k
 
     for i in range(lookback_bars + 1, n_t):
         if not mask[i]:
@@ -108,14 +110,15 @@ def compute_xs_targets(
         ret = panel.c[:, sig_i] / panel.c[:, sig_i - lookback_bars] - 1.0
         # Stable argsort (deterministic tie-break by coin order)
         order = np.argsort(ret, kind="stable")
-        lo_idx, hi_idx = int(order[0]), int(order[-1])
+        lo_idx = order[:top_k]
+        hi_idx = order[-top_k:]
         w = np.zeros(n_c, dtype=np.float64)
         if direction == 1:
-            w[hi_idx] = 0.5
-            w[lo_idx] = -0.5
+            w[hi_idx] = leg_w
+            w[lo_idx] = -leg_w
         else:
-            w[lo_idx] = 0.5
-            w[hi_idx] = -0.5
+            w[lo_idx] = leg_w
+            w[hi_idx] = -leg_w
         weights[:, i] = w
     return weights
 
@@ -290,22 +293,26 @@ def random_pair_baseline(
     *,
     n_reps: int = 200,
     seed: int = 7,
+    top_k: int = 1,
 ) -> tuple[float, float]:
-    """200-run seeded random-pair baseline (random 1 Long + 1 distinct Short every Monday)."""
+    """200-run seeded random-basket baseline (random K Long + K distinct Short every Monday)."""
     mask = monday_rebalance_mask(panel.t)
     rebal_idx = np.where(mask)[0]
     rebal_idx = rebal_idx[rebal_idx >= lookback_bars + 1]
     n_c, n_t = panel.n_coins, panel.n_bars
+    if top_k < 1 or 2 * top_k > n_c:
+        raise ValueError(f"need 1 <= top_k <= n_coins // 2; got top_k={top_k}, n_coins={n_c}")
+    leg_w = 0.5 / top_k
     rng = np.random.default_rng(seed)
     means = np.empty(n_reps, dtype=np.float64)
 
     for rep in range(n_reps):
         weights = np.full((n_c, n_t), np.nan, dtype=np.float64)
         for idx in rebal_idx:
-            pair = rng.choice(n_c, size=2, replace=False)
+            picked = rng.choice(n_c, size=2 * top_k, replace=False)
             w = np.zeros(n_c, dtype=np.float64)
-            w[int(pair[0])] = 0.5
-            w[int(pair[1])] = -0.5
+            w[picked[:top_k]] = leg_w
+            w[picked[top_k:]] = -leg_w
             weights[:, int(idx)] = w
         res = run_xs_backtest(panel, weights, cfg)
         means[rep] = float(res.period_returns_pct.mean()) if len(res.period_returns_pct) else 0.0
