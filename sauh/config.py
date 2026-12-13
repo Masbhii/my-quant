@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import math
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
+from typing import Any
 
 MODES = ("backtest", "paper", "testnet", "live")
 ALLOWED_COINS = ("BTC", "ETH", "SOL", "HYPE")
+SECTIONS = ("run", "risk", "limits")
 
 
 class ConfigError(ValueError):
@@ -33,18 +36,53 @@ def parse_config(text: str) -> Config:
         raw = tomllib.loads(text)
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"invalid TOML: {exc}") from exc
-    flat: dict = {}
-    for section in ("run", "risk", "limits"):
-        flat.update(raw.get(section, {}))
+    unknown_sections = set(raw) - set(SECTIONS)
+    if unknown_sections:
+        raise ConfigError(f"unknown tables or top-level keys: {sorted(unknown_sections)}")
+    flat: dict[str, Any] = {}
+    for section in SECTIONS:
+        table = raw.get(section, {})
+        if not isinstance(table, dict):
+            raise ConfigError(f"[{section}] must be a table")
+        for key, value in table.items():
+            if key in flat:
+                raise ConfigError(f"key {key!r} appears in more than one table")
+            flat[key] = value
     known = set(Config.__dataclass_fields__)
     unknown = set(flat) - known
     if unknown:
         raise ConfigError(f"unknown keys: {sorted(unknown)}")
-    if "coins" in flat:
-        flat["coins"] = tuple(flat["coins"])
-    cfg = Config(**flat)
+    cfg = Config(**{k: _check_type(k, v) for k, v in flat.items()})
     validate(cfg)
     return cfg
+
+
+def _check_type(key: str, value: Any) -> Any:
+    """Reject wrong types instead of coercing. The only widening allowed is int -> float."""
+    default = {f.name: f.default for f in fields(Config)}[key]
+    if isinstance(default, bool):
+        if not isinstance(value, bool):
+            raise ConfigError(f"{key} must be true or false (unquoted), got {value!r}")
+        return value
+    if isinstance(default, int):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ConfigError(f"{key} must be an integer, got {value!r}")
+        return value
+    if isinstance(default, float):
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            raise ConfigError(f"{key} must be a number, got {value!r}")
+        if not math.isfinite(value):
+            raise ConfigError(f"{key} must be finite, got {value!r}")
+        return float(value)
+    if isinstance(default, str):
+        if not isinstance(value, str):
+            raise ConfigError(f"{key} must be a string, got {value!r}")
+        return value
+    if isinstance(default, tuple):
+        if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+            raise ConfigError(f"{key} must be a list of strings, got {value!r}")
+        return tuple(value)
+    raise ConfigError(f"no type rule for {key}")
 
 
 def validate(cfg: Config) -> None:
