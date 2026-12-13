@@ -29,3 +29,17 @@ Every number in this document was measured directly on the development machine (
 | Daily loss limit + sticky drawdown kill switch across restart | 2026-12-13 | `tests/test_paper_journal.py::test_guard_drills_daily_loss_and_sticky_kill_switch_across_restart` | 4% daily loss blocked entry (`daily_loss_limit`); 16% drawdown fired `KILL_SWITCH` (`killed=1` in SQLite); stayed locked after restart on next UTC day |
 | Live two-key gate refusal (D9) | 2026-12-13 | `tests/test_paper_journal.py::test_daily_report_indonesian_and_cli_live_gate` | `sauh run` with `mode="live", confirm_live=true` and unset `SAUH_LIVE` exited 2 (`LIVE_NOT_CONFIRMED`) |
 | 7-day continuous host paper soak & 10-min host firewall block | Pending | Target VPS / mini-PC | Not yet run (requires 24/7 host; do not claim until executed) |
+
+---
+
+## 3. Drills (Phase 6 — Testnet / Live Safety)
+
+| Drill | Date (UTC) | Method | Observed result |
+|---|---|---|---|
+| Crash between entry fill and stop placement (fault injection) | 2026-12-13 | `tests/test_executor.py::test_drill_crash_between_entry_fill_and_stop_reconciles_d13` | On restart, `reconcile_startup` detected `exchange_only`, logged `RECONCILE_MISMATCH`, and neither closed nor adopted the position (D13) |
+| Duplicate `cloid` submission | 2026-12-13 | `tests/test_executor.py::test_drill_duplicate_cloid_is_deduplicated` | Second identical entry returned `DUPLICATE_CLOID` without sending a second exchange request |
+| Partial fill -> stop sized to filled amount + resting verification | 2026-12-13 | `tests/test_executor.py::test_partial_fill_sizes_stop_to_filled_amount_and_verifies_resting` | Requested 5.0, filled 3.25 -> reduce-only stop placed for 3.25 and verified in `open_orders()` |
+| Stop placement failure -> immediate flatten | 2026-12-13 | `tests/test_executor.py::test_stop_placement_failure_flattens_immediately` | Logged `STOP_PLACEMENT_FAILED` and immediately flattened via reduce-only IOC |
+| Network timeout -> query by `cloid` before retry | 2026-12-13 | `tests/test_executor.py::test_timeout_queries_by_cloid_and_rejected_order_is_logged` | Logged `TIMEOUT_QUERIED_CLOID`, recovered fill, placed verified stop |
+| Two-key live gate (D9) + SDK isolation | 2026-12-13 | `tests/test_executor.py::test_live_gate_d9_refuses_without_both_keys`, `test_only_executor_imports_hyperliquid_sdk` | `Executor` refused live without both `confirm_live=True` and `SAUH_LIVE=1`; only `sauh/executor.py` imports `hyperliquid` |
+| 14-day live testnet run & slippage distribution | Pending | Operator testnet API wallet on host | Not yet run (requires operator's testnet wallet). **Live trading remains disabled** because Phase 4 verdict is `not supported` across all 8 pairs |

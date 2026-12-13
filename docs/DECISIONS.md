@@ -150,6 +150,13 @@ per coin in `positions` where `status='OPEN'`, restores `cash`, `peak`, `day_sta
 process restarts), and skips any `(coin, bar_t)` already marked `BAR_PROCESSED` in `events` so a
 mid-bar crash and restart never duplicates an entry.
 
+## D31. Injectable `ExchangeGateway` and deterministic 16-byte `cloid` (`executor.py`)
+Only `sauh/executor.py` imports `hyperliquid-python-sdk==0.24.1` (lazy-imported inside
+`HyperliquidSDKGateway`, so the research/test stack runs without `[live]`). All order logic runs
+against the `ExchangeGateway` protocol, enabling offline fault-injection drills. `make_cloid`
+generates deterministic 16-byte hex `cloid`s (`0x` + 32 hex chars via `blake2b`), matching SDK
+0.24.1 `Cloid._validate()`.
+
 ---
 
 ## Verified external facts (re-verification of Appendix D)
@@ -172,3 +179,4 @@ the official page on that date. Re-check before Phase 6.
 | F10 | `fundingHistory` returns **500 rows per request** when querying a long range (`{"type": "fundingHistory", "coin": "BTC", "startTime": 1672531200000}` -> 500 rows, 2023-05-12T00:00Z to 2023-06-25T10:00Z; HYPE -> 500 rows, 2024-12-05T10:00Z to 2024-12-26T05:00Z). Timestamps carry small ms jitter (e.g. `.048s`) | Measured 2026-12-13 | Live mainnet `/info` |
 | F11 | Live `meta` target coins: BTC `(szDecimals=5, maxLeverage=40, marginTableId=56, tier1>150M)`, ETH `(4, 25, 55, >100M)`, SOL `(2, 20, 54, >70M)`, HYPE `(2, 10, 52, >20M)`; all `onlyIsolated=False`. Confirms D8 tier-0 formula for our notional | Measured 2026-12-13 | `tests/fixtures/meta_2026-12-13.json` |
 | F12 | Live `candleSnapshot` caps: `1m` 5,000 (3.47 d), `5m` 5,000 (17.36 d), `15m` 5,000 (52.07 d), `1h` 5,000 (208.29 d, all 4 coins), `4h` 5,000 (833.17 d BTC/ETH/SOL) and 4,428 (737.83 d HYPE, listed 2024-12-05), `1d` 2,308 BTC/ETH, 2,282 SOL, 739 HYPE. Last bar returned is still-forming (`T > now`) | Measured 2026-12-13 | Live mainnet `/info` & `tests/fixtures/candleSnapshot_BTC_1h_50_2026-12-13.json` |
+| F13 | Installed `hyperliquid-python-sdk==0.24.1` signatures verified by `inspect`: `Exchange(wallet, base_url, account_address, timeout)`, `bulk_orders(order_requests, builder=None, grouping='na')`, `schedule_cancel(time: Optional[int])`, `bulk_cancel(cancel_requests)`, `Info(base_url, skip_ws=True)`, `frontend_open_orders(address)`, `query_order_by_cloid(user, cloid: Cloid)`, `Cloid` requires `'0x'` + 32 hex chars (16 bytes), `OrderRequest` keys `{coin, is_buy, sz, limit_px, order_type, reduce_only, cloid}` | Verified 2026-12-13 | Installed `hyperliquid-python-sdk==0.24.1` source |
