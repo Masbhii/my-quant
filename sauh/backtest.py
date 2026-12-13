@@ -13,13 +13,16 @@ Conventions (all documented because they decide results):
 
 from __future__ import annotations
 
+import sqlite3
 from dataclasses import dataclass, field
 
 import numpy as np
 
 from .rules import liquidation_price, maintenance_margin_rate
 from .sizing import position_size
+from .store import load_candles, load_funding
 from .strategies import Bars, Signals
+from .types import Candle, FundingPoint
 
 
 @dataclass(frozen=True)
@@ -175,3 +178,48 @@ def run_backtest(bars: Bars, sig: Signals, cfg: BtConfig) -> BtResult:
         equity[i] = cash + mtm
 
     return BtResult(trades, equity, in_mkt, rejected)
+
+
+def bars_from_candles(candles: list[Candle], funding: list[FundingPoint]) -> Bars:
+    """Build `Bars` and per-bar funding sum via `numpy.searchsorted`.
+
+    A funding point at timestamp `t` belongs to the bar whose `[open, close_t]` contains `t`
+    (inclusive on both ends). Funding outside all bars is ignored.
+    """
+    n = len(candles)
+    if n == 0:
+        empty_i = np.empty(0, dtype=np.int64)
+        empty_f = np.empty(0, dtype=np.float64)
+        return Bars(empty_i, empty_f, empty_f, empty_f, empty_f, empty_f)
+
+    t = np.array([c.t for c in candles], dtype=np.int64)
+    close_t = np.array([c.close_t for c in candles], dtype=np.int64)
+    o = np.array([c.open for c in candles], dtype=np.float64)
+    h = np.array([c.high for c in candles], dtype=np.float64)
+    lo = np.array([c.low for c in candles], dtype=np.float64)
+    c = np.array([c.close for c in candles], dtype=np.float64)
+
+    bar_funding = np.zeros(n, dtype=np.float64)
+    if funding:
+        pts = sorted(funding, key=lambda p: p.time)
+        f_times = np.array([p.time for p in pts], dtype=np.int64)
+        f_rates = np.array([p.rate for p in pts], dtype=np.float64)
+        csum = np.concatenate(([0.0], np.cumsum(f_rates)))
+        idx_lo = np.searchsorted(f_times, t, side="left")
+        idx_hi = np.searchsorted(f_times, close_t, side="right")
+        bar_funding = csum[idx_hi] - csum[idx_lo]
+
+    return Bars(t=t, o=o, h=h, l=lo, c=c, funding=bar_funding)
+
+
+def bars_from_db(
+    con: sqlite3.Connection,
+    coin: str,
+    interval: str,
+    start: int | None = None,
+    end: int | None = None,
+) -> Bars:
+    """Load closed candles and funding for `(coin, interval)` from SQLite into `Bars`."""
+    candles = load_candles(con, coin, interval, start=start, end=end)
+    funding = load_funding(con, coin)
+    return bars_from_candles(candles, funding)
