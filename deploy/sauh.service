@@ -1,0 +1,19 @@
+[Unit]
+Description=Sauh trading daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=sauh
+WorkingDirectory=/opt/sauh
+EnvironmentFile=/etc/sauh/env
+ExecStart=/opt/sauh/.venv/bin/python -m sauh.cli run --config /etc/sauh/sauh.toml
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/sauh
+StateDirectory=sauh
+
+[Install]
+WantedBy=multi-user.target
