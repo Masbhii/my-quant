@@ -281,7 +281,12 @@ def cmd_collect(args: argparse.Namespace) -> int:
     con = connect(str(db_path))
     try:
         col = Collector(con, client, limiter=limiter)
-        summary = col.collect_all(coins, intervals, funding_days=args.funding_days)
+        summary = col.collect_all(
+            coins,
+            intervals,
+            funding_days=args.funding_days,
+            backfill_earlier_funding=args.backfill_earlier_funding,
+        )
         c_total = con.execute("SELECT COUNT(*) FROM candles").fetchone()[0]
         f_total = con.execute("SELECT COUNT(*) FROM funding").fetchone()[0]
     except ParseError as exc:
@@ -1152,6 +1157,11 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--db", default=str(DEFAULT_DB))
     c.add_argument("--testnet", action="store_true")
     c.add_argument("--funding-days", type=int, default=DEFAULT_FUNDING_DAYS)
+    c.add_argument(
+        "--backfill-earlier-funding",
+        action="store_true",
+        help="juga ambil funding yang lebih lama dari data funding paling awal di DB",
+    )
     c.add_argument("--weight-per-min", type=float, default=DEFAULT_WEIGHT_PER_MIN)
     c.add_argument("--json", action="store_true")
     c.set_defaults(func=cmd_collect)

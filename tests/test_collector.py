@@ -127,6 +127,35 @@ def test_backfill_funding_paginates_and_resumes_idempotently(tmp_path: Path) -> 
     assert len(load_funding(con, "ETH")) == 12
 
 
+def test_backfill_funding_earlier_fills_older_history(tmp_path: Path) -> None:
+    now = 1_700_000_000_000
+    # 5 days of hourly rows (120 hours)
+    start_5d = now - 5 * 24 * HOUR_MS
+    all_rows = [_raw_funding("BTC", start_5d + i * HOUR_MS) for i in range(120)]
+
+    def transport(payload: dict) -> list[dict]:
+        return [
+            r
+            for r in all_rows
+            if payload["startTime"] <= r["time"] <= payload.get("endTime", 10**18)
+        ][:25]
+
+    con = connect(str(tmp_path / "older.db"))
+    client = InfoClient(transport, sleep=lambda s: None)
+
+    # First collect only last 1 day (24 rows)
+    backfill_funding(con, client, "BTC", now_ms=now, default_days=1)
+    assert len(load_funding(con, "BTC")) == 24
+
+    # Now expand to 5 days with backfill_earlier=True -> fills the missing earlier 96 hours
+    n_added = backfill_funding(
+        con, client, "BTC", now_ms=now, default_days=5, backfill_earlier=True
+    )
+    assert n_added == 96
+    assert len(load_funding(con, "BTC")) == 120
+    con.close()
+
+
 def test_collector_tracks_rate_limit_weight(tmp_path: Path) -> None:
     t0 = 1_700_000_000_000 - (1_700_000_000_000 % HOUR_MS)
     now = t0 + 2 * HOUR_MS + 1000

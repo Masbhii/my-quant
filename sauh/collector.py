@@ -13,6 +13,7 @@ from dataclasses import dataclass
 
 from .hl_info import HOUR_MS, INTERVAL_MS, InfoClient, RateLimiter
 from .store import (
+    earliest_funding_time,
     find_gaps,
     latest_funding_time,
     latest_time,
@@ -84,21 +85,38 @@ def backfill_funding(
     end_ms: int | None = None,
     now_ms: int | None = None,
     default_days: int = DEFAULT_FUNDING_DAYS,
+    backfill_earlier: bool = False,
 ) -> int:
-    """Paginated funding collection. Resumes from latest stored funding time if start_ms is None."""
+    """Paginated funding collection. Resumes from latest stored funding time if start_ms is None.
+
+    When `backfill_earlier=True` and `now - default_days` precedes the earliest stored funding row,
+    also fetches `[now - default_days, earliest_stored - 1]` so deeper history (e.g. 850d for 4h)
+    can be backfilled into an existing DB idempotently.
+    """
     now = _now_ms() if now_ms is None else now_ms
     end = now if end_ms is None else end_ms
+    total = 0
+
     if start_ms is not None:
-        start = start_ms
-    else:
-        last = latest_funding_time(con, coin)
-        start = last + 1 if last is not None else now - default_days * 24 * HOUR_MS
-    if start >= end:
-        return 0
-    pts = client.funding(coin, start, end)
-    if not pts:
-        return 0
-    return upsert_funding(con, pts)
+        if start_ms >= end:
+            return 0
+        pts = client.funding(coin, start_ms, end)
+        return upsert_funding(con, pts) if pts else 0
+
+    desired_start = now - default_days * 24 * HOUR_MS
+    earliest = earliest_funding_time(con, coin)
+    if backfill_earlier and earliest is not None and desired_start < earliest - 2 * HOUR_MS:
+        older = client.funding(coin, desired_start, earliest - 1)
+        if older:
+            total += upsert_funding(con, older)
+
+    last = latest_funding_time(con, coin)
+    start = last + 1 if last is not None else desired_start
+    if start < end:
+        newer = client.funding(coin, start, end)
+        if newer:
+            total += upsert_funding(con, newer)
+    return total
 
 
 @dataclass(frozen=True)
@@ -144,6 +162,7 @@ class Collector:
         coins: tuple[str, ...],
         intervals: tuple[str, ...],
         funding_days: int = DEFAULT_FUNDING_DAYS,
+        backfill_earlier_funding: bool = False,
     ) -> dict[str, object]:
         now = self._now()
         candle_written: dict[str, int] = {}
@@ -154,7 +173,12 @@ class Collector:
                 candle_written[f"{coin}:{iv}"] = n
             if funding_days > 0:
                 nf = backfill_funding(
-                    self.con, self.client, coin, now_ms=now, default_days=funding_days
+                    self.con,
+                    self.client,
+                    coin,
+                    now_ms=now,
+                    default_days=funding_days,
+                    backfill_earlier=backfill_earlier_funding,
                 )
                 funding_written[coin] = nf
         return {

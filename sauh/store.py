@@ -101,6 +101,11 @@ def latest_funding_time(con: sqlite3.Connection, coin: str) -> int | None:
     return row[0]
 
 
+def earliest_funding_time(con: sqlite3.Connection, coin: str) -> int | None:
+    row = con.execute("SELECT MIN(time) FROM funding WHERE coin=?", (coin,)).fetchone()
+    return row[0]
+
+
 def list_series(con: sqlite3.Connection) -> list[tuple[str, str]]:
     cur = con.execute("SELECT DISTINCT coin, interval FROM candles ORDER BY coin, interval")
     return [(r[0], r[1]) for r in cur]
