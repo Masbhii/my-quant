@@ -128,6 +128,20 @@ defaults to `500` weight/min (41.7% of the 1,200/min IP limit, strictly below ha
 210 days of funding history (covering 100% of the 5,000-bar `1h` window; configurable via
 `--funding-days`).
 
+## D28. Regime split by 24-bar causal realized volatility median
+Out-of-sample trades are partitioned into two halves by the strictly causal 24-bar rolling standard
+deviation of 1-bar log returns (`sauh.walkforward.realized_volatility`, tested for prefix
+truncation invariance). The median is computed over the OOS test bars; trades entered at
+`rv >= median` go to the high-volatility (trending/active) half and `rv < median` go to the
+low-volatility (ranging/quiet) half.
+
+## D29. Walk-forward parameter grids, embargo, and coin-flip baseline
+Parameter search is restricted to small grids (`donchian`: 18 combinations; `rsi_reversion`: 36
+combinations, D16). Default `1h` folds use `train=1500`, `test=500`, `embargo=48` (7 OOS folds
+covering 3,500 bars); `embargo` is enforced to be at least the longest allowed holding period
+(`48` bars). The coin-flip baseline runs 200 seeded repetitions (`seed=7`) on the OOS span with
+matched entry frequency, 50/50 direction, and identical ATR stop and exit rules.
+
 ---
 
 ## Verified external facts (re-verification of Appendix D)
