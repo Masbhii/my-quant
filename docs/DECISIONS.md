@@ -157,6 +157,16 @@ against the `ExchangeGateway` protocol, enabling offline fault-injection drills.
 generates deterministic 16-byte hex `cloid`s (`0x` + 32 hex chars via `blake2b`), matching SDK
 0.24.1 `Cloid._validate()`.
 
+## D32. Immutable backtest run registry & Bonferroni multiple-testing correction
+Every `sauh backtest` run is persisted to SQLite (`backtest_runs`, `backtest_trades`,
+`backtest_equity`) with its canonical params, git commit, data range, cost config, summary,
+SHA256 `data_fingerprint`, and deterministic `run_hash`. SQLite `BEFORE UPDATE` and `BEFORE DELETE`
+triggers enforce immutability so old runs can never be overwritten. Unique `(coin, strategy,
+interval, params)` combinations are counted per coin in `tested_combinations`. The Phase 4
+verdict rule applies a Bonferroni multiple-testing correction on the t-stat gate:
+`t_crit(m) = max(2.0, NormalDist().inv_cdf(1 - 0.05 / (2 * m)))` where `m` is the number of
+unique parameter combinations tested on that coin (`m=1 -> 2.00`, `m=54 -> 3.31`).
+
 ---
 
 ## Verified external facts (re-verification of Appendix D)
