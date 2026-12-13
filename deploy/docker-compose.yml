@@ -1,0 +1,15 @@
+services:
+  sauh:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    env_file:
+      # Put real secrets outside the repo (chmod 600); never commit real values.
+      - /etc/sauh/env
+    volumes:
+      - sauh_data:/data
+    command: ["python", "-m", "sauh.cli", "run", "--config", "/data/sauh.toml", "--db", "/data/sauh.db"]
+
+volumes:
+  sauh_data:

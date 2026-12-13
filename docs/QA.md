@@ -15,7 +15,9 @@ Every number in this document was measured directly on the development machine (
 | Full collector backfill (`BTC,ETH,SOL,HYPE` × `1h,4h,1d` + 210 d funding) | < 50% of 1,200 weight/min IP budget | **301.4 s**, **3,000 weight** at **500/1,200 weight/min (41.7%)** -> 47,053 candles, 20,160 funding rows | `python -m sauh.cli collect --coins BTC,ETH,SOL,HYPE --intervals 1h,4h,1d` |
 | Incremental idempotent `sauh collect` (same hour) | 0 duplicate rows | **47,061 -> 47,061** candles, **20,164 -> 20,164** funding (332 weight) | SQLite `COUNT(*)` before and after |
 | `sauh results` reproducibility | identical across runs | **SHA256 identical** (`097EE27A...633E23`) | `Get-FileHash docs/RESULTS.md` across 2 consecutive runs |
-| Daemon 24 h RSS, idle CPU, weekly DB growth | measured on host | **Pending Phase 8 host deployment** | — |
+| SQLite DB size (4 coins × `1h,4h,1d` + 210 d funding) | measured | **4,382,720 bytes (4.18 MiB)** for 47,061 candles + 20,164 funding rows | `(Get-Item data\sauh.db).Length` |
+| Full test suite (`pytest -q`) | green | **158 passed in 3.26 s** | `python -m pytest -q` on Python 3.11.9 |
+| Daemon 24 h RSS, idle CPU, weekly DB growth | measured on host | **Pending target host deployment** (Docker & systemd not present on Windows dev laptop; not fabricated) | — |
 
 ---
 
