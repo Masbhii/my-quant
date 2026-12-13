@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import asdict, dataclass
+from statistics import NormalDist
 
 import numpy as np
 
@@ -126,14 +127,31 @@ def summarize_trades(
     )
 
 
-def evaluate_verdict(summary: Summary, expectancy_at_5bps: float, coin_flip_p95: float) -> str:
-    """Mechanical Phase 4 verdict rule (D19). No editorializing past this rule."""
+def adjusted_t_threshold(n_combinations: int, alpha: float = 0.05) -> float:
+    """Bonferroni-adjusted critical t-threshold for multiple testing across `n_combinations` (D32).
+
+    At m = 1 returns 2.0 (preserving the Phase 4 baseline); for m > 1 raises the threshold via
+    NormalDist().inv_cdf(1 - alpha / (2 * m)) so p-hacking requires proportionally stronger proof.
+    """
+    m = max(1, int(n_combinations))
+    z = NormalDist().inv_cdf(1.0 - alpha / (2.0 * m))
+    return max(2.0, float(z))
+
+
+def evaluate_verdict(
+    summary: Summary,
+    expectancy_at_5bps: float,
+    coin_flip_p95: float,
+    n_combinations: int = 1,
+) -> str:
+    """Mechanical Phase 4 verdict rule (D19) with Bonferroni multiple-testing correction (D32)."""
     ci_lo = summary.expectancy_ci[0]
+    t_crit = adjusted_t_threshold(n_combinations)
     passed = (
         summary.trades > 0
         and math.isfinite(ci_lo)
         and ci_lo > 0.0
-        and summary.t_stat > 2.0
+        and summary.t_stat > t_crit
         and math.isfinite(expectancy_at_5bps)
         and expectancy_at_5bps > 0.0
         and math.isfinite(coin_flip_p95)

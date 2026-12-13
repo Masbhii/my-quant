@@ -6,13 +6,22 @@ bar-processed markers, and the sticky kill switch are reconstructed directly fro
 
 from __future__ import annotations
 
+import hashlib
+import json
+import math
 import sqlite3
+import subprocess
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
+import numpy as np
+
+from .backtest import BtConfig, BtResult, Trade
 from .metrics import Summary, wilson_interval
 from .sizing import DAY_MS
+from .strategies import Bars
 
 JOURNAL_SCHEMA = """
 CREATE TABLE IF NOT EXISTS orders (
@@ -80,6 +89,88 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS idx_events_mode_kind ON events (mode, kind, ts_ms);
 CREATE INDEX IF NOT EXISTS idx_fills_mode_ts ON fills (mode, ts_ms);
 CREATE INDEX IF NOT EXISTS idx_positions_mode_coin ON positions (mode, coin, id);
+
+CREATE TABLE IF NOT EXISTS backtest_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at_ms INTEGER NOT NULL,
+    strategy TEXT NOT NULL,
+    coin TEXT NOT NULL,
+    interval TEXT NOT NULL,
+    params_json TEXT NOT NULL,
+    git_commit TEXT NOT NULL,
+    data_start_t INTEGER,
+    data_end_t INTEGER,
+    bars_count INTEGER NOT NULL,
+    cost_config_json TEXT NOT NULL,
+    summary_json TEXT NOT NULL,
+    data_fingerprint TEXT NOT NULL,
+    run_hash TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS backtest_trades (
+    run_id INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    side INTEGER NOT NULL,
+    entry_i INTEGER NOT NULL,
+    exit_i INTEGER NOT NULL,
+    entry_px REAL NOT NULL,
+    exit_px REAL NOT NULL,
+    size REAL NOT NULL,
+    risk_usd REAL NOT NULL,
+    fees REAL NOT NULL,
+    funding REAL NOT NULL,
+    pnl REAL NOT NULL,
+    r REAL NOT NULL,
+    reason TEXT NOT NULL,
+    PRIMARY KEY (run_id, seq),
+    FOREIGN KEY (run_id) REFERENCES backtest_runs(id)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS backtest_equity (
+    run_id INTEGER NOT NULL,
+    bar_i INTEGER NOT NULL,
+    bar_t INTEGER NOT NULL,
+    equity REAL NOT NULL,
+    PRIMARY KEY (run_id, bar_i),
+    FOREIGN KEY (run_id) REFERENCES backtest_runs(id)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS tested_combinations (
+    coin TEXT NOT NULL,
+    strategy TEXT NOT NULL,
+    interval TEXT NOT NULL,
+    params_json TEXT NOT NULL,
+    first_ts_ms INTEGER NOT NULL,
+    PRIMARY KEY (coin, strategy, interval, params_json)
+) WITHOUT ROWID;
+
+CREATE TRIGGER IF NOT EXISTS trg_backtest_runs_no_update
+BEFORE UPDATE ON backtest_runs
+BEGIN
+    SELECT RAISE(ABORT, 'backtest_runs is immutable');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_backtest_runs_no_delete
+BEFORE DELETE ON backtest_runs
+BEGIN
+    SELECT RAISE(ABORT, 'backtest_runs is immutable');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_backtest_trades_no_update
+BEFORE UPDATE ON backtest_trades
+BEGIN
+    SELECT RAISE(ABORT, 'backtest_trades is immutable');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_backtest_trades_no_delete
+BEFORE DELETE ON backtest_trades
+BEGIN
+    SELECT RAISE(ABORT, 'backtest_trades is immutable');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_backtest_equity_no_update
+BEFORE UPDATE ON backtest_equity
+BEGIN
+    SELECT RAISE(ABORT, 'backtest_equity is immutable');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_backtest_equity_no_delete
+BEFORE DELETE ON backtest_equity
+BEGIN
+    SELECT RAISE(ABORT, 'backtest_equity is immutable');
+END;
 """
 
 
@@ -525,3 +616,318 @@ def compute_drift(
         status=status,
         detail=detail,
     )
+
+
+def _canonical_json(obj: Any) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _sanitize_summary(summary: Summary) -> dict[str, Any]:
+    raw = summary.as_dict()
+
+    def _clean(v: Any) -> Any:
+        if isinstance(v, float):
+            if math.isnan(v):
+                return None
+            if math.isinf(v):
+                return "inf" if v > 0 else "-inf"
+            return v
+        if isinstance(v, list | tuple):
+            return [_clean(x) for x in v]
+        return v
+
+    return {k: _clean(v) for k, v in raw.items()}
+
+
+def data_fingerprint(bars: Bars) -> str:
+    """Deterministic SHA256 fingerprint over all OHLC + timestamp + funding arrays."""
+    h = hashlib.sha256()
+    for arr in (bars.t, bars.o, bars.h, bars.l, bars.c, bars.funding):
+        h.update(np.ascontiguousarray(arr).tobytes())
+    return h.hexdigest()
+
+
+def cost_config_dict(cfg: BtConfig) -> dict[str, Any]:
+    return {
+        "equity0": cfg.equity0,
+        "risk_pct": cfg.risk_pct,
+        "taker_fee": cfg.taker_fee,
+        "maker_fee": cfg.maker_fee,
+        "slippage_bps": cfg.slippage_bps,
+        "max_leverage": cfg.max_leverage,
+        "exchange_max_leverage": cfg.exchange_max_leverage,
+        "sz_decimals": cfg.sz_decimals,
+        "min_notional": cfg.min_notional,
+    }
+
+
+def compute_run_hash(
+    *,
+    strategy: str,
+    coin: str,
+    interval: str,
+    params: dict[str, Any],
+    cfg: BtConfig,
+    fingerprint: str,
+) -> str:
+    """Deterministic SHA256 identifying the exact backtest inputs (excluding wall-clock time)."""
+    payload = _canonical_json(
+        {
+            "strategy": strategy,
+            "coin": coin,
+            "interval": interval,
+            "params": params,
+            "cost_config": cost_config_dict(cfg),
+            "data_fingerprint": fingerprint,
+        }
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def current_git_commit() -> str:
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL, text=True
+        ).strip()
+        return out or "unknown"
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def record_tested_combination(
+    con: sqlite3.Connection,
+    *,
+    coin: str,
+    strategy: str,
+    interval: str,
+    params: dict[str, Any],
+    ts_ms: int,
+) -> None:
+    """Idempotently record a tested parameter combination for multiple-testing correction (D32)."""
+    with con:
+        con.execute(
+            "INSERT OR IGNORE INTO tested_combinations "
+            "(coin, strategy, interval, params_json, first_ts_ms) VALUES (?,?,?,?,?)",
+            (coin, strategy, interval, _canonical_json(params), ts_ms),
+        )
+
+
+def count_tested_combinations(con: sqlite3.Connection, coin: str) -> int:
+    row = con.execute("SELECT COUNT(*) FROM tested_combinations WHERE coin=?", (coin,)).fetchone()
+    return int(row[0]) if row else 0
+
+
+@dataclass(frozen=True)
+class StoredRun:
+    id: int
+    created_at_ms: int
+    strategy: str
+    coin: str
+    interval: str
+    params: dict[str, Any]
+    git_commit: str
+    data_start_t: int | None
+    data_end_t: int | None
+    bars_count: int
+    cost_config: dict[str, Any]
+    summary: dict[str, Any]
+    data_fingerprint: str
+    run_hash: str
+
+
+@dataclass(frozen=True)
+class LoadedRun:
+    meta: StoredRun
+    trades: list[Trade]
+    bar_times: np.ndarray
+    equity: np.ndarray
+
+
+def save_backtest_run(
+    con: sqlite3.Connection,
+    *,
+    strategy: str,
+    coin: str,
+    interval: str,
+    params: dict[str, Any],
+    cfg: BtConfig,
+    bars: Bars,
+    res: BtResult,
+    summary: Summary,
+    ts_ms: int,
+    git_commit: str | None = None,
+) -> StoredRun:
+    """Persist an immutable backtest run, its trades, its equity curve, and tested combo count."""
+    init_journal(con)
+    fp = data_fingerprint(bars)
+    rhash = compute_run_hash(
+        strategy=strategy, coin=coin, interval=interval, params=params, cfg=cfg, fingerprint=fp
+    )
+    commit = current_git_commit() if git_commit is None else git_commit
+    params_json = _canonical_json(params)
+    cost_json = _canonical_json(cost_config_dict(cfg))
+    summary_dict = _sanitize_summary(summary)
+    summary_json = _canonical_json(summary_dict)
+    start_t = int(bars.t[0]) if len(bars) > 0 else None
+    end_t = int(bars.t[-1]) if len(bars) > 0 else None
+
+    with con:
+        cur = con.execute(
+            "INSERT INTO backtest_runs "
+            "(created_at_ms, strategy, coin, interval, params_json, git_commit, "
+            "data_start_t, data_end_t, bars_count, cost_config_json, summary_json, "
+            "data_fingerprint, run_hash) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                ts_ms,
+                strategy,
+                coin,
+                interval,
+                params_json,
+                commit,
+                start_t,
+                end_t,
+                len(bars),
+                cost_json,
+                summary_json,
+                fp,
+                rhash,
+            ),
+        )
+        run_id = int(cur.lastrowid or 0)
+        if res.trades:
+            con.executemany(
+                "INSERT INTO backtest_trades VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                [
+                    (
+                        run_id,
+                        seq,
+                        t.side,
+                        t.entry_i,
+                        t.exit_i,
+                        t.entry_px,
+                        t.exit_px,
+                        t.size,
+                        t.risk_usd,
+                        t.fees,
+                        t.funding,
+                        t.pnl,
+                        t.r,
+                        t.reason,
+                    )
+                    for seq, t in enumerate(res.trades)
+                ],
+            )
+        if len(res.equity) > 0:
+            con.executemany(
+                "INSERT INTO backtest_equity VALUES (?,?,?,?)",
+                [(run_id, i, int(bars.t[i]), float(res.equity[i])) for i in range(len(res.equity))],
+            )
+        con.execute(
+            "INSERT OR IGNORE INTO tested_combinations "
+            "(coin, strategy, interval, params_json, first_ts_ms) VALUES (?,?,?,?,?)",
+            (coin, strategy, interval, params_json, ts_ms),
+        )
+
+    return StoredRun(
+        id=run_id,
+        created_at_ms=ts_ms,
+        strategy=strategy,
+        coin=coin,
+        interval=interval,
+        params=dict(params),
+        git_commit=commit,
+        data_start_t=start_t,
+        data_end_t=end_t,
+        bars_count=len(bars),
+        cost_config=cost_config_dict(cfg),
+        summary=summary_dict,
+        data_fingerprint=fp,
+        run_hash=rhash,
+    )
+
+
+def _row_to_stored_run(row: tuple[Any, ...]) -> StoredRun:
+    return StoredRun(
+        id=int(row[0]),
+        created_at_ms=int(row[1]),
+        strategy=str(row[2]),
+        coin=str(row[3]),
+        interval=str(row[4]),
+        params=json.loads(row[5]),
+        git_commit=str(row[6]),
+        data_start_t=int(row[7]) if row[7] is not None else None,
+        data_end_t=int(row[8]) if row[8] is not None else None,
+        bars_count=int(row[9]),
+        cost_config=json.loads(row[10]),
+        summary=json.loads(row[11]),
+        data_fingerprint=str(row[12]),
+        run_hash=str(row[13]),
+    )
+
+
+def list_backtest_runs(
+    con: sqlite3.Connection,
+    *,
+    coin: str | None = None,
+    strategy: str | None = None,
+    limit: int = 20,
+) -> list[StoredRun]:
+    init_journal(con)
+    q = (
+        "SELECT id, created_at_ms, strategy, coin, interval, params_json, git_commit, "
+        "data_start_t, data_end_t, bars_count, cost_config_json, summary_json, "
+        "data_fingerprint, run_hash FROM backtest_runs WHERE 1=1"
+    )
+    args: list[object] = []
+    if coin is not None:
+        q += " AND coin=?"
+        args.append(coin)
+    if strategy is not None:
+        q += " AND strategy=?"
+        args.append(strategy)
+    q += " ORDER BY id DESC LIMIT ?"
+    args.append(limit)
+    return [_row_to_stored_run(r) for r in con.execute(q, args)]
+
+
+def load_backtest_run(con: sqlite3.Connection, run_id: int) -> LoadedRun | None:
+    """Reopen a saved backtest run (meta, trades, equity) from SQLite without re-running."""
+    init_journal(con)
+    row = con.execute(
+        "SELECT id, created_at_ms, strategy, coin, interval, params_json, git_commit, "
+        "data_start_t, data_end_t, bars_count, cost_config_json, summary_json, "
+        "data_fingerprint, run_hash FROM backtest_runs WHERE id=?",
+        (run_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    meta = _row_to_stored_run(row)
+    trade_rows = con.execute(
+        "SELECT side, entry_i, exit_i, entry_px, exit_px, size, risk_usd, fees, funding, "
+        "pnl, r, reason FROM backtest_trades WHERE run_id=? ORDER BY seq",
+        (run_id,),
+    ).fetchall()
+    trades = [
+        Trade(
+            side=int(r[0]),
+            entry_i=int(r[1]),
+            exit_i=int(r[2]),
+            entry_px=float(r[3]),
+            exit_px=float(r[4]),
+            size=float(r[5]),
+            risk_usd=float(r[6]),
+            fees=float(r[7]),
+            funding=float(r[8]),
+            pnl=float(r[9]),
+            r=float(r[10]),
+            reason=str(r[11]),
+        )
+        for r in trade_rows
+    ]
+    eq_rows = con.execute(
+        "SELECT bar_t, equity FROM backtest_equity WHERE run_id=? ORDER BY bar_i",
+        (run_id,),
+    ).fetchall()
+    bar_times = np.array([int(r[0]) for r in eq_rows], dtype=np.int64)
+    equity = np.array([float(r[1]) for r in eq_rows], dtype=np.float64)
+    return LoadedRun(meta=meta, trades=trades, bar_times=bar_times, equity=equity)

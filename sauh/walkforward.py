@@ -10,7 +10,7 @@ import numpy as np
 
 from .backtest import BtConfig, Trade, run_backtest
 from .indicators import atr, donchian_high, donchian_low
-from .metrics import Summary, evaluate_verdict, summarize_trades
+from .metrics import Summary, adjusted_t_threshold, evaluate_verdict, summarize_trades
 from .strategies import STRATEGIES, Bars, Signals, param_grid
 
 
@@ -320,6 +320,8 @@ class EvaluationReport:
     oos_bars: int
     n_folds: int
     grid_size: int
+    tested_combinations: int
+    t_threshold: float
     oos_summary: Summary
     costs: list[CostRow]
     regimes: RegimeSplit
@@ -340,6 +342,7 @@ def evaluate_strategy(
     min_trades: int = 5,
     n_reps: int = 200,
     seed: int = 7,
+    tested_combinations: int | None = None,
 ) -> EvaluationReport:
     grid = default_grid(strategy)
     req_embargo = min_embargo_for_grid(strategy, grid)
@@ -360,7 +363,9 @@ def evaluate_strategy(
     reg = regime_split(bars, fres, cfg.equity0, seed=seed)
     bh = buy_and_hold_return_pct(bars, folds)
     cf = coin_flip_baseline(bars, strategy, folds, cfg, len(oos_trades), n_reps=n_reps, seed=seed)
-    v = evaluate_verdict(oos_sum, exp_5bps, cf.p95_r)
+    m_tested = max(len(grid), tested_combinations or len(grid))
+    t_crit = adjusted_t_threshold(m_tested)
+    v = evaluate_verdict(oos_sum, exp_5bps, cf.p95_r, n_combinations=m_tested)
     return EvaluationReport(
         coin=coin,
         strategy=strategy,
@@ -369,6 +374,8 @@ def evaluate_strategy(
         oos_bars=oos_bars,
         n_folds=len(folds),
         grid_size=len(grid),
+        tested_combinations=m_tested,
+        t_threshold=t_crit,
         oos_summary=oos_sum,
         costs=costs,
         regimes=reg,
@@ -394,7 +401,8 @@ def render_results_markdown(
         "A `(coin, strategy)` pair is marked **`edge supported`** if and only if all four hold "
         "on out-of-sample (OOS) walk-forward trades:",
         "1. 95% bootstrap CI lower bound of expectancy > 0 (`n > 0`).",
-        "2. `t-stat > 2.0`.",
+        "2. `t-stat > t_crit(m)` where `t_crit(m) = max(2.0, inv_cdf(1 - 0.05 / (2m)))` "
+        "(Bonferroni correction for `m` unique parameter combinations tested on that coin, D32).",
         "3. Expectancy at **5 bps** taker slippage > 0.",
         "4. Expectancy > 95th percentile of the 200-run seeded coin-flip baseline.",
         "",
@@ -411,9 +419,10 @@ def render_results_markdown(
         "",
         "## Headline Out-of-Sample Table",
         "",
-        "| Coin | Strategy | Interval | OOS n | Win rate (95% Wilson) | Expectancy R (95% boot CI) "
-        "| t-stat | PF | Max DD | 5bps E[R] | Coin-flip p95 | B&H | Verdict |",
-        "|---|---|---|---:|---|---|---:|---:|---:|---:|---:|---:|---|",
+        "| Coin | Strategy | Interval | OOS n | Combos (m) | t_crit | Win rate (95% Wilson) "
+        "| Expectancy R (95% boot CI) | t-stat | PF | Max DD | 5bps E[R] | Coin-flip p95 | B&H "
+        "| Verdict |",
+        "|---|---|---|---:|---:|---:|---|---|---:|---:|---:|---:|---:|---:|---|",
     ]
     any_supported = False
     for r in reports:
@@ -432,9 +441,9 @@ def render_results_markdown(
         if r.verdict == "edge supported":
             any_supported = True
         lines.append(
-            f"| {r.coin} | {r.strategy} | {r.interval} | {s.trades} | {wr_str} | "
-            f"{s.expectancy_r:+.3f} {ci_str} | {s.t_stat:+.2f} | {pf_str} | "
-            f"{s.max_drawdown_pct:.1f}% | {e5:+.3f} | {r.coin_flip.p95_r:+.3f} | "
+            f"| {r.coin} | {r.strategy} | {r.interval} | {s.trades} | {r.tested_combinations} | "
+            f"{r.t_threshold:.2f} | {wr_str} | {s.expectancy_r:+.3f} {ci_str} | {s.t_stat:+.2f} | "
+            f"{pf_str} | {s.max_drawdown_pct:.1f}% | {e5:+.3f} | {r.coin_flip.p95_r:+.3f} | "
             f"{r.buy_hold_pct:+.1f}% | **{r.verdict}** |"
         )
 

@@ -44,15 +44,25 @@ from sauh.journal import (
     backup_db,
     build_daily_report,
     compute_drift,
+    count_tested_combinations,
     format_daily_report_id,
     init_journal,
     latest_heartbeat_ms,
+    list_backtest_runs,
+    load_backtest_run,
+    record_tested_combination,
+    save_backtest_run,
 )
 from sauh.metrics import summarize
 from sauh.paper import PaperEngine
 from sauh.store import connect, list_series
 from sauh.strategies import STRATEGIES
-from sauh.walkforward import evaluate_strategy, make_strategy_fn, render_results_markdown
+from sauh.walkforward import (
+    default_grid,
+    evaluate_strategy,
+    make_strategy_fn,
+    render_results_markdown,
+)
 
 # Verified live mainnet meta (2026-12-13, F11): (sz_decimals, exchange_max_leverage).
 COIN_META: dict[str, tuple[int, int]] = {
@@ -463,9 +473,32 @@ def cmd_backtest(args: argparse.Namespace) -> int:
     fee_pct_eq = s.fees_usd / cfg.equity0 * 100.0
     fund_pct_eq = s.funding_usd / cfg.equity0 * 100.0
 
+    con = connect(str(db_path))
+    try:
+        stored = save_backtest_run(
+            con,
+            strategy=args.strategy,
+            coin=args.coin,
+            interval=args.interval,
+            params=params,
+            cfg=cfg,
+            bars=bars,
+            res=res,
+            summary=s,
+            ts_ms=int(datetime.now(UTC).timestamp() * 1000),
+        )
+        tested_n = count_tested_combinations(con, args.coin)
+    finally:
+        con.close()
+
     if args.json:
         payload = {
             "ok": True,
+            "run_id": stored.id,
+            "run_hash": stored.run_hash,
+            "data_fingerprint": stored.data_fingerprint,
+            "git_commit": stored.git_commit,
+            "tested_combinations": tested_n,
             "coin": args.coin,
             "strategy": args.strategy,
             "interval": args.interval,
@@ -480,7 +513,15 @@ def cmd_backtest(args: argparse.Namespace) -> int:
         ci_str = (
             f"[{s.expectancy_ci[0]:+.3f}, {s.expectancy_ci[1]:+.3f}]" if s.trades > 0 else "[n/a]"
         )
-        print(f"Backtest {args.strategy} | {args.coin} {args.interval} ({len(bars)} bar)")
+        print(
+            f"Backtest #{stored.id} | {args.strategy} | "
+            f"{args.coin} {args.interval} ({len(bars)} bar)"
+        )
+        print(
+            f"  Run hash / data : {stored.run_hash[:12]} / "
+            f"{stored.data_fingerprint[:12]} (git {stored.git_commit})"
+        )
+        print(f"  Kombinasi diuji : {tested_n} kombinasi unik pada {args.coin}")
         print(f"  Transaksi (n)   : {s.trades}")
         print(
             f"  Win rate        : {s.win_rate * 100:.1f}% "
@@ -528,7 +569,19 @@ def cmd_walkforward(args: argparse.Namespace) -> int:
 
     con = connect(str(db_path))
     try:
+        init_journal(con)
         bars = bars_from_db(con, args.coin, args.interval)
+        now_ms = int(datetime.now(UTC).timestamp() * 1000)
+        for p in default_grid(args.strategy):
+            record_tested_combination(
+                con,
+                coin=args.coin,
+                strategy=args.strategy,
+                interval=args.interval,
+                params=p,
+                ts_ms=now_ms,
+            )
+        tested_m = count_tested_combinations(con, args.coin)
     finally:
         con.close()
 
@@ -543,6 +596,7 @@ def cmd_walkforward(args: argparse.Namespace) -> int:
             test=args.test,
             embargo=args.embargo,
             seed=args.seed,
+            tested_combinations=tested_m,
         )
     except ValueError as exc:
         if args.json:
@@ -594,10 +648,23 @@ def cmd_results(args: argparse.Namespace) -> int:
     con = connect(str(db_path))
     reports = []
     try:
+        init_journal(con)
+        now_ms = int(datetime.now(UTC).timestamp() * 1000)
         for coin in ALLOWED_COINS:
             bars = bars_from_db(con, coin, args.interval)
             if len(bars) == 0:
                 continue
+            for strategy in ("donchian", "rsi_reversion"):
+                for p in default_grid(strategy):
+                    record_tested_combination(
+                        con,
+                        coin=coin,
+                        strategy=strategy,
+                        interval=args.interval,
+                        params=p,
+                        ts_ms=now_ms,
+                    )
+            tested_m = count_tested_combinations(con, coin)
             cfg = _bt_config_for(coin)
             for strategy in ("donchian", "rsi_reversion"):
                 rep = evaluate_strategy(
@@ -610,6 +677,7 @@ def cmd_results(args: argparse.Namespace) -> int:
                     test=args.test,
                     embargo=args.embargo,
                     seed=args.seed,
+                    tested_combinations=tested_m,
                 )
                 reports.append(rep)
     except ValueError as exc:
@@ -925,6 +993,144 @@ def cmd_backup(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_runs(args: argparse.Namespace) -> int:
+    db_path = Path(args.db)
+    if not db_path.exists():
+        msg = f"database tidak ditemukan: {db_path}"
+        if args.json:
+            print(json.dumps({"ok": False, "error": {"code": "DB_MISSING", "detail": msg}}))
+        else:
+            print(msg, file=sys.stderr)
+        return EXIT_RUNTIME
+    con = connect(str(db_path))
+    try:
+        runs = list_backtest_runs(con, coin=args.coin, strategy=args.strategy, limit=args.limit)
+        combos = {c: count_tested_combinations(con, c) for c in ALLOWED_COINS}
+    finally:
+        con.close()
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "tested_combinations": combos,
+                    "runs": [asdict(r) for r in runs],
+                },
+                indent=2,
+            )
+        )
+    else:
+        if not runs:
+            print(f"Belum ada run backtest tersimpan di {db_path}.")
+        else:
+            print(
+                f"{'ID':>4s} | {'Waktu UTC':16s} | {'Koin':4s} | {'Strategi':13s} | "
+                f"{'Int':3s} | {'n':>4s} | {'E[R]':>7s} | {'t':>6s} | {'DD%':>5s} | {'Hash':10s}"
+            )
+            for r in runs:
+                s = r.summary
+                print(
+                    f"{r.id:4d} | {_fmt_utc(r.created_at_ms)[:16]:16s} | {r.coin:4s} | "
+                    f"{r.strategy:13s} | {r.interval:3s} | {int(s['trades']):4d} | "
+                    f"{float(s['expectancy_r']):+7.3f} | {float(s['t_stat']):+6.2f} | "
+                    f"{float(s['max_drawdown_pct']):5.1f} | {r.run_hash[:10]:10s}"
+                )
+        print(f"Kombinasi unik diuji per koin: {combos}")
+    return EXIT_OK
+
+
+def cmd_compare(args: argparse.Namespace) -> int:
+    db_path = Path(args.db)
+    if not db_path.exists():
+        msg = f"database tidak ditemukan: {db_path}"
+        if args.json:
+            print(json.dumps({"ok": False, "error": {"code": "DB_MISSING", "detail": msg}}))
+        else:
+            print(msg, file=sys.stderr)
+        return EXIT_RUNTIME
+    con = connect(str(db_path))
+    try:
+        a = load_backtest_run(con, args.id_a)
+        b = load_backtest_run(con, args.id_b)
+    finally:
+        con.close()
+    if a is None or b is None:
+        missing = [i for i, r in ((args.id_a, a), (args.id_b, b)) if r is None]
+        msg = f"run tidak ditemukan: {missing}"
+        if args.json:
+            print(json.dumps({"ok": False, "error": {"code": "RUN_NOT_FOUND", "detail": msg}}))
+        else:
+            print(msg, file=sys.stderr)
+        return EXIT_RUNTIME
+
+    sa, sb = a.meta.summary, b.meta.summary
+    same_data = a.meta.data_fingerprint == b.meta.data_fingerprint
+    same_hash = a.meta.run_hash == b.meta.run_hash
+    deltas = {
+        "trades": int(sb["trades"]) - int(sa["trades"]),
+        "expectancy_r": round(float(sb["expectancy_r"]) - float(sa["expectancy_r"]), 6),
+        "t_stat": round(float(sb["t_stat"]) - float(sa["t_stat"]), 4),
+        "max_drawdown_pct": round(float(sb["max_drawdown_pct"]) - float(sa["max_drawdown_pct"]), 4),
+        "total_return_pct": round(float(sb["total_return_pct"]) - float(sa["total_return_pct"]), 4),
+    }
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "run_a": asdict(a.meta),
+                    "run_b": asdict(b.meta),
+                    "same_data_fingerprint": same_data,
+                    "same_run_hash": same_hash,
+                    "trades_loaded": {"a": len(a.trades), "b": len(b.trades)},
+                    "equity_points_loaded": {"a": len(a.equity), "b": len(b.equity)},
+                    "deltas_b_minus_a": deltas,
+                },
+                indent=2,
+            )
+        )
+    else:
+        print(
+            f"Perbandingan Run #{a.meta.id} vs Run #{b.meta.id} (dibuka dari SQLite tanpa re-run)"
+        )
+        print(
+            f"  Run A : {a.meta.coin} {a.meta.strategy} {a.meta.interval} params={a.meta.params} "
+            f"git={a.meta.git_commit} hash={a.meta.run_hash[:12]}"
+        )
+        print(
+            f"  Run B : {b.meta.coin} {b.meta.strategy} {b.meta.interval} params={b.meta.params} "
+            f"git={b.meta.git_commit} hash={b.meta.run_hash[:12]}"
+        )
+        print(f"  Fingerprint data sama : {'YA' if same_data else 'TIDAK'}")
+        print(f"  Run hash identik      : {'YA' if same_hash else 'TIDAK'}")
+        print(
+            f"  Transaksi (n)         : {sa['trades']} vs {sb['trades']} "
+            f"(delta {deltas['trades']:+d})"
+        )
+        print(
+            f"  Ekspektansi (R)       : {float(sa['expectancy_r']):+.3f} vs "
+            f"{float(sb['expectancy_r']):+.3f} (delta {deltas['expectancy_r']:+.3f})"
+        )
+        print(
+            f"  t-stat                : {float(sa['t_stat']):+.2f} vs "
+            f"{float(sb['t_stat']):+.2f} (delta {deltas['t_stat']:+.2f})"
+        )
+        print(
+            f"  Max drawdown (%)      : {float(sa['max_drawdown_pct']):.2f}% vs "
+            f"{float(sb['max_drawdown_pct']):.2f}% (delta {deltas['max_drawdown_pct']:+.2f}%)"
+        )
+        print(
+            f"  Return total (%)      : {float(sa['total_return_pct']):+.2f}% vs "
+            f"{float(sb['total_return_pct']):+.2f}% (delta {deltas['total_return_pct']:+.2f}%)"
+        )
+        print(
+            f"  Baris dimuat (trades/equity): A={len(a.trades)}/{len(a.equity)}, "
+            f"B={len(b.trades)}/{len(b.equity)}"
+        )
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="sauh", description="Sauh: riset dan eksekusi perp Hyperliquid"
@@ -1025,6 +1231,21 @@ def build_parser() -> argparse.ArgumentParser:
     bk_p.add_argument("--db", default=str(DEFAULT_DB))
     bk_p.add_argument("--out", required=True)
     bk_p.set_defaults(func=cmd_backup)
+
+    runs_p = sub.add_parser("runs", help="daftar run backtest tersimpan di SQLite")
+    runs_p.add_argument("--db", default=str(DEFAULT_DB))
+    runs_p.add_argument("--coin", default=None)
+    runs_p.add_argument("--strategy", default=None)
+    runs_p.add_argument("--limit", type=int, default=20)
+    runs_p.add_argument("--json", action="store_true")
+    runs_p.set_defaults(func=cmd_runs)
+
+    cmp_p = sub.add_parser("compare", help="bandingkan dua run backtest tersimpan tanpa re-run")
+    cmp_p.add_argument("id_a", type=int)
+    cmp_p.add_argument("id_b", type=int)
+    cmp_p.add_argument("--db", default=str(DEFAULT_DB))
+    cmp_p.add_argument("--json", action="store_true")
+    cmp_p.set_defaults(func=cmd_compare)
 
     return p
 
