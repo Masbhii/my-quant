@@ -29,3 +29,7 @@ select = ["E", "F", "I", "B", "UP"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+
+[[tool.mypy.overrides]]
+module = ["hyperliquid.*", "eth_account.*"]
+ignore_missing_imports = true

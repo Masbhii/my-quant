@@ -30,6 +30,7 @@ from sauh.collector import (
     check_gaps,
 )
 from sauh.config import ALLOWED_COINS, ConfigError, live_allowed, parse_config
+from sauh.executor import Executor, HyperliquidSDKGateway, LiveGateError
 from sauh.hl_info import (
     INTERVAL_MS,
     MAINNET_URL,
@@ -623,8 +624,56 @@ def cmd_run(args: argparse.Namespace) -> int:
             print(msg, file=sys.stderr)
         return EXIT_USAGE
 
+    if cfg.mode in ("testnet", "live"):
+        api_key = os.environ.get("HL_API_WALLET_PRIVATE_KEY", "")
+        account_addr = os.environ.get("HL_ACCOUNT_ADDRESS", "")
+        if not api_key or not account_addr:
+            msg = "HL_API_WALLET_PRIVATE_KEY dan HL_ACCOUNT_ADDRESS harus disetel di lingkungan"
+            if args.json:
+                print(json.dumps({"ok": False, "error": {"code": "CONFIG_INVALID", "detail": msg}}))
+            else:
+                print(msg, file=sys.stderr)
+            return EXIT_USAGE
+        db_path = Path(args.db)
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        con = connect(str(db_path))
+        try:
+            gw = HyperliquidSDKGateway(
+                api_private_key=api_key,
+                account_address=account_addr,
+                testnet=(cfg.mode == "testnet"),
+            )
+            exe = Executor(con, cfg, gw, env=os.environ)
+            unresolved = exe.reconcile_startup()
+            if unresolved:
+                msg = f"ketidakcocokan rekonsiliasi: {unresolved}"
+                if args.json:
+                    print(
+                        json.dumps(
+                            {
+                                "ok": False,
+                                "error": {"code": "RECONCILE_MISMATCH", "detail": msg},
+                                "unresolved": unresolved,
+                            }
+                        )
+                    )
+                else:
+                    print(f"BERHENTI (D13) — {msg}", file=sys.stderr)
+                return EXIT_RUNTIME
+            exe.refresh_deadman()
+            if args.json:
+                print(json.dumps({"ok": True, "mode": cfg.mode, "reconcile": "clean"}))
+            else:
+                print(f"Rekonsiliasi {cfg.mode} bersih; schedule_cancel aktif.")
+        except LiveGateError as exc:
+            print(str(exc), file=sys.stderr)
+            return EXIT_USAGE
+        finally:
+            con.close()
+        return EXIT_OK
+
     if cfg.mode != "paper":
-        msg = f"mode {cfg.mode!r} memerlukan executor Fase 6 (saat ini hanya mode 'paper')"
+        msg = f"mode {cfg.mode!r} tidak didukung oleh `sauh run`"
         if args.json:
             print(json.dumps({"ok": False, "error": {"code": "CONFIG_INVALID", "detail": msg}}))
         else:
@@ -707,6 +756,65 @@ def cmd_report(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_flatten(args: argparse.Namespace) -> int:
+    if not args.confirm:
+        msg = "flatten dibatalkan: tambahkan --confirm untuk menutup semua posisi reduce-only"
+        if args.json:
+            print(json.dumps({"ok": False, "error": {"code": "CONFIG_INVALID", "detail": msg}}))
+        else:
+            print(msg, file=sys.stderr)
+        return EXIT_USAGE
+    try:
+        cfg = parse_config(Path(args.config).read_text(encoding="utf-8"))
+    except (FileNotFoundError, ConfigError) as exc:
+        if args.json:
+            print(
+                json.dumps({"ok": False, "error": {"code": "CONFIG_INVALID", "detail": str(exc)}})
+            )
+        else:
+            print(f"Konfigurasi tidak valid: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+
+    if cfg.mode == "live" and not live_allowed(cfg, os.environ):
+        msg = "flatten live ditolak: butuh confirm_live=true dan SAUH_LIVE=1 (D9)"
+        if args.json:
+            print(json.dumps({"ok": False, "error": {"code": "LIVE_NOT_CONFIRMED", "detail": msg}}))
+        else:
+            print(msg, file=sys.stderr)
+        return EXIT_USAGE
+
+    api_key = os.environ.get("HL_API_WALLET_PRIVATE_KEY", "")
+    account_addr = os.environ.get("HL_ACCOUNT_ADDRESS", "")
+    if not api_key or not account_addr:
+        msg = "HL_API_WALLET_PRIVATE_KEY dan HL_ACCOUNT_ADDRESS harus disetel di lingkungan"
+        if args.json:
+            print(json.dumps({"ok": False, "error": {"code": "CONFIG_INVALID", "detail": msg}}))
+        else:
+            print(msg, file=sys.stderr)
+        return EXIT_USAGE
+
+    con = connect(str(Path(args.db)))
+    try:
+        gw = HyperliquidSDKGateway(
+            api_private_key=api_key,
+            account_address=account_addr,
+            testnet=(cfg.mode == "testnet"),
+        )
+        exe = Executor(con, cfg, gw, env=os.environ)
+        res = exe.flatten_all({c: COIN_META[c][0] for c in COIN_META})
+    finally:
+        con.close()
+
+    if args.json:
+        print(json.dumps({"ok": True, **res}, indent=2))
+    else:
+        print(
+            f"Flatten selesai: dibatalkan={res['cancelled']} order, "
+            f"ditutup={list(res['flattened'])}"
+        )
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="sauh", description="Sauh: riset dan eksekusi perp Hyperliquid"
@@ -783,6 +891,13 @@ def build_parser() -> argparse.ArgumentParser:
     rep_p.add_argument("--db", default=str(DEFAULT_DB))
     rep_p.add_argument("--json", action="store_true")
     rep_p.set_defaults(func=cmd_report)
+
+    fl_p = sub.add_parser("flatten", help="tutup semua posisi reduce-only dan batalkan semua order")
+    fl_p.add_argument("--config", default=str(REPO_ROOT / "config" / "sauh.example.toml"))
+    fl_p.add_argument("--db", default=str(DEFAULT_DB))
+    fl_p.add_argument("--confirm", action="store_true")
+    fl_p.add_argument("--json", action="store_true")
+    fl_p.set_defaults(func=cmd_flatten)
 
     return p
 
