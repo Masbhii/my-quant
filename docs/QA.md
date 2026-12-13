@@ -16,7 +16,8 @@ Every number in this document was measured directly on the development machine (
 | Incremental idempotent `sauh collect` (same hour) | 0 duplicate rows | **47,061 -> 47,061** candles, **20,164 -> 20,164** funding (332 weight) | SQLite `COUNT(*)` before and after |
 | `sauh results` reproducibility | identical across runs | **SHA256 identical** (`097EE27A...633E23`) | `Get-FileHash docs/RESULTS.md` across 2 consecutive runs |
 | SQLite DB size (4 coins × `1h,4h,1d` + 210 d funding) | measured | **4,382,720 bytes (4.18 MiB)** for 47,061 candles + 20,164 funding rows | `(Get-Item data\sauh.db).Length` |
-| Full test suite (`pytest -q`) | green | **158 passed in 3.26 s** | `python -m pytest -q` on Python 3.11.9 |
+| Full test suite (`pytest -q`) | green | **171 passed in 6.44 s** (clean clone without DB: `170 passed, 1 skipped`) | `python -m pytest -q` on Python 3.11.9 |
+| Clean-clone quick start (`git clone` -> fresh `.venv` -> `pip install -e ".[dev]"` -> `ruff`, `mypy`, `pytest`, `doctor`, `collect BTC 1h`, first `backtest`) | reproducible | **252.5 s** (all 6 exit codes `0`) | Fresh clone in `%TEMP%\sauh-clean-check` on 2026-12-13 |
 | Daemon 24 h RSS, idle CPU, weekly DB growth | measured on host | **Pending target host deployment** (Docker & systemd not present on Windows dev laptop; not fabricated) | — |
 
 ---
