@@ -167,6 +167,14 @@ verdict rule applies a Bonferroni multiple-testing correction on the t-stat gate
 `t_crit(m) = max(2.0, NormalDist().inv_cdf(1 - 0.05 / (2 * m)))` where `m` is the number of
 unique parameter combinations tested on that coin (`m=1 -> 2.00`, `m=54 -> 3.31`).
 
+## D33. Separate multi-asset cross-sectional engine (`sauh/xs_backtest.py`)
+To evaluate pre-registered cross-sectional relative strength (`docs/PREREG_XS.md`) without
+altering the single-asset engine (`sauh/backtest.py`, D1), multi-asset market-neutral backtesting
+lives in `sauh/xs_backtest.py`. It inner-joins coins on common timestamps, executes weekly Monday
+`00:00 UTC` rebalances strictly from prior bar close (D2), charges taker fees and adverse slippage
+only on actual traded delta `|q_new - q_old|`, applies real bar-by-bar funding (D17), and
+enforces exact equity conservation (`equity[-1] - equity0 == gross - fees - slippage - funding`).
+
 ---
 
 ## Verified external facts (re-verification of Appendix D)
