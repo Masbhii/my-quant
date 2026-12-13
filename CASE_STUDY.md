@@ -26,9 +26,9 @@ Build a deterministic, auditable, rule-based research and execution system for H
 - **Measured:** A single 5,000-bar backtest runs in **73.6 ms** (`donchian`) and **21.7 ms** (`rsi_reversion`), and all 158 tests pass in **3.26 s** ([docs/QA.md](docs/QA.md)). Independent bar-by-bar equity recomputation from the trade list matches `res.equity` to **`1e-6`** across all 4 coins × 5,000 bars. Property tests enforce equity conservation, prefix-truncation no-lookahead, one-position-at-a-time, and price scale invariance (both joint price/equity linear PnL scaling and fixed-equity R-invariance).
 - **Trade-off declined:** Writing a faster fully vectorized backtest whose intraday stop-before-TP, gap-fill, and liquidation-guard semantics are harder to audit and easier to break with off-by-one bugs.
 
-### 4. Walk-Forward with Embargo & Seeded Coin-Flip Baseline
-- **Measured:** Parameter grids are capped at 18 (`donchian`) and 36 (`rsi_reversion`) combinations across 7 rolling OOS folds (`train=1500`, `test=500`, `embargo=48` bars). Running the full 8-evaluation report (`python -m sauh.cli results`), including 5 cost scenarios, causal 24-bar realized-volatility regime splits, and **200 seeded coin-flip repetitions** per pair, completes in **35.2 s** and reproduces the exact same SHA256 (`097EE27A...633E23`) across runs.
-- **Trade-off declined:** Tuning parameters on the full 5,000-bar dataset and quoting an in-sample Sharpe ratio.
+### 4. Walk-Forward with Embargo, Seeded Coin-Flip Baseline, & Bonferroni Registry
+- **Measured:** Parameter grids are capped at 18 (`donchian`) and 36 (`rsi_reversion`) combinations across 6 rolling OOS folds (`train=1500`, `test=500`, `embargo=48` bars). Every backtest run is persisted immutably in SQLite (`backtest_runs`, `backtest_trades`, `backtest_equity` protected by `BEFORE UPDATE`/`DELETE` triggers) and unique tested combinations per coin raise the verdict t-threshold via Bonferroni correction (`D32`: `m=1 -> 2.00`, `m=54 -> 3.31`, `m=110 -> 3.51`). Following a read-only Step 0 causal diagnostic ([docs/DIAG_STEP0.md](docs/DIAG_STEP0.md)) — which showed actual 1h cost drag was `+0.091R` to `+0.227R` (due to tight 1h `ATR%` of `0.555%–1.210%`) and `4h/1h` `ATR%` scaled `2.23×–2.70×` — we pre-registered ([docs/PREREG_4H.md](docs/PREREG_4H.md)) and ran `4h` Baseline + `H1` causal symmetric relative funding filter (`58.4 s`, SHA256 identical across runs, [docs/RESULTS_4H.md](docs/RESULTS_4H.md)).
+- **Trade-off declined:** Tuning parameters on the full 5,000-bar dataset, resetting the multiple-testing counter across experiments, or quoting an in-sample Sharpe ratio.
 
 ### 5. Isolated Live Execution & Fault-Injection Drills
 - **Measured:** Only `sauh/executor.py` imports `hyperliquid-python-sdk==0.24.1` (verified statically by test). Offline fault-injection drills verified: partial fills (3.25 of 5.0) size the exchange-side reduce-only stop to **3.25** and verify it resting in `open_orders()`; stop-placement failure immediately triggers a reduce-only IOC flatten; a simulated crash between entry fill and stop placement is detected on restart as `exchange_only` without auto-closing or adopting (D13); duplicate `cloid`s are deduplicated locally; and `sauh backup` atomically backed up **4,382,720 bytes** of WAL-mode SQLite with `PRAGMA integrity_check = ok`.
@@ -36,10 +36,10 @@ Build a deterministic, auditable, rule-based research and execution system for H
 
 ## Result
 
-- **Out-of-sample verdict ([docs/RESULTS.md](docs/RESULTS.md)):** **`not supported` across all 8 `(coin, strategy)` pairs (`edge supported = 0`)**.
-  - Example of why sample size and baselines matter: `HYPE` `rsi_reversion` showed a **66.7% win rate** and **+0.207R** expectancy, but over only **`n = 18`** trades (95% bootstrap CI `[-0.255, +0.635]`, `t = +0.89`, coin-flip 95th percentile `+0.685R`).
-  - Example of why win rate misleads: `SOL` `rsi_reversion` had a **56.2% win rate** (`n = 16`) yet **-0.177R** expectancy after costs.
-- **Engineering outcome:** Live trading remains disabled by design. All 158 tests, `ruff`, `mypy` (19 source files), and `sauh doctor` pass cleanly. Live 7-day paper soak and 14-day testnet soak remain explicitly open pending deployment on a 24/7 host with operator testnet credentials.
+- **Out-of-sample verdicts:**
+  - **`1h` ([docs/RESULTS.md](docs/RESULTS.md)):** **`not supported` across all 8 `(coin, strategy)` pairs (`edge supported = 0`)**. Step 0 ([docs/DIAG_STEP0.md](docs/DIAG_STEP0.md)) revealed that `ETH donchian`'s `+0.203R` (`n = 91`, `t = +0.42`) was driven by a single `+40.458R` trade (mean excluding top-3 trades was `-0.425R`).
+  - **`4h` Baseline & `H1` ([docs/RESULTS_4H.md](docs/RESULTS_4H.md)):** Moving to `4h` cut measured fee drag to `0.014R–0.039R` (matching Step 0's projection), and 7/8 walk-forward pairs turned slightly positive, yet **`0 / 16` passed (`edge supported = 0`, max `t = +1.25` vs `t_crit = 3.51`)**. Separating the 625-day Clean Unseen window (`< 2026-05-19 UTC`) from the 208-day Overlap window showed `BTC` and `SOL` `donchian` were negative in Unseen (`-0.074R`, `-0.149R`) despite looking positive in Overlap (`+0.376R`, `+0.434R`).
+- **Engineering outcome:** Live trading remains disabled by design, and the single-asset `1h/4h` milestone is closed honestly per pre-registration. All **171 tests**, `ruff`, `mypy` (21 source files), and `sauh doctor` pass cleanly. Remaining host-only and mainnet steps are tracked in [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## What Went Wrong (Real Failures & Fixes)
 

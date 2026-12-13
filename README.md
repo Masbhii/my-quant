@@ -2,7 +2,7 @@
 
 **Sauh** (Indonesian: *anchor*) is a deterministic, rule-based research, backtesting, and execution system for Hyperliquid perpetual futures on **BTC, ETH, SOL, and HYPE**. It collects candles and hourly funding into SQLite, evaluates two static strategies (`donchian` breakout and `rsi_reversion`) with realistic fees, slippage, funding, and stop semantics, judges them out-of-sample with confidence intervals and a coin-flip baseline, and isolates live order execution behind a two-key safety gate.
 
-**What this is not:** Sauh makes **no profit claims** and uses **no LLM or machine learning**. Its purpose is to test cheaply and honestly whether a simple rule-based edge exists on a small account ($200 reference equity). **In our current out-of-sample evaluation (`docs/RESULTS.md`), no strategy passed the mechanical verdict rule (`edge supported = 0` of 8), so live trading remains disabled.**
+**What this is not:** Sauh makes **no profit claims** and uses **no LLM or machine learning**. Its purpose is to test cheaply and honestly whether a simple rule-based edge exists on a small account ($200 reference equity). **In our current out-of-sample evaluations (`docs/RESULTS.md` on `1h` and `docs/RESULTS_4H.md` on `4h` + `H1`), no strategy passed the mechanical verdict rule (`edge supported = 0` of 8 on `1h`, `0` of 16 on `4h`), so live trading remains disabled.**
 
 > **Risk disclaimer:** Perpetual futures are leveraged derivatives that can lose 100% of deposited margin. This repository is a software engineering and quantitative research portfolio project, not financial advice or a live profit guarantee. Never run `mode = "live"` with funds you cannot afford to lose completely.
 
@@ -10,20 +10,23 @@
 
 ## Out-of-Sample Results (`docs/RESULTS.md`)
 
-Generated deterministically by `python -m sauh.cli results` on 2026-12-13 (`1h`, 5,000 bars/coin, 7 rolling walk-forward folds: `train=1500`, `test=500`, `embargo=48`, `seed=7`, 200 coin-flip repetitions). A pair is marked **`edge supported`** only if all four mechanical gates pass: 95% bootstrap CI lower bound > 0, `t-stat > 2.0`, expectancy at 5 bps taker slippage > 0, and expectancy > coin-flip 95th percentile.
+Generated deterministically by `python -m sauh.cli results` on 2026-12-13 (`1h`, 5,000 bars/coin, 6 rolling walk-forward folds: `train=1500`, `test=500`, `embargo=48`, `seed=7`, 200 coin-flip repetitions). A pair is marked **`edge supported`** only if all four mechanical gates pass: 95% bootstrap CI lower bound > 0, `t-stat > t_crit(m)` (Bonferroni-corrected for cumulative tested combinations `m` per coin, D32), expectancy at 5 bps taker slippage > 0, and expectancy > coin-flip 95th percentile.
 
-| Coin | Strategy | Interval | OOS n | Win rate (95% Wilson) | Expectancy R (95% boot CI) | t-stat | 5bps E[R] | Coin-flip p95 | Verdict |
-|---|---|---|---:|---|---|---:|---:|---:|---|
-| BTC | donchian | 1h | 89 | 25.8% [17.9%, 35.8%] | -0.063 [-0.446, +0.413] | -0.28 | -0.125 | +0.394 | **not supported** |
-| BTC | rsi_reversion | 1h | 29 | 48.3% [31.4%, 65.6%] | -0.308 [-0.633, +0.032] | -1.84 | -0.389 | +0.447 | **not supported** |
-| ETH | donchian | 1h | 91 | 24.2% [16.5%, 33.9%] | +0.203 [-0.489, +1.281] | +0.42 | +0.131 | +0.471 | **not supported** |
-| ETH | rsi_reversion | 1h | 19 | 47.4% [27.3%, 68.3%] | -0.309 [-0.654, +0.038] | -1.67 | -0.348 | +1.059 | **not supported** |
-| SOL | donchian | 1h | 97 | 24.7% [17.2%, 34.2%] | -0.157 [-0.482, +0.242] | -0.83 | -0.193 | +0.400 | **not supported** |
-| SOL | rsi_reversion | 1h | 16 | 56.2% [33.2%, 76.9%] | -0.177 [-0.607, +0.258] | -0.78 | -0.212 | +0.667 | **not supported** |
-| HYPE | donchian | 1h | 98 | 22.4% [15.3%, 31.7%] | -0.065 [-0.481, +0.545] | -0.25 | -0.125 | +0.319 | **not supported** |
-| HYPE | rsi_reversion | 1h | 18 | 66.7% [43.7%, 83.7%] | +0.207 [-0.255, +0.635] | +0.89 | +0.182 | +0.685 | **not supported** |
+| Coin | Strategy | Interval | OOS n | Combos (m) | t_crit | Win rate (95% Wilson) | Expectancy R (95% boot CI) | t-stat | 5bps E[R] | Coin-flip p95 | Verdict |
+|---|---|---|---:|---:|---:|---|---|---:|---:|---:|---|
+| BTC | donchian | 1h | 89 | 54 | 3.31 | 25.8% [17.9%, 35.8%] | -0.063 [-0.446, +0.413] | -0.28 | -0.125 | +0.394 | **not supported** |
+| BTC | rsi_reversion | 1h | 29 | 54 | 3.31 | 48.3% [31.4%, 65.6%] | -0.308 [-0.633, +0.032] | -1.84 | -0.389 | +0.447 | **not supported** |
+| ETH | donchian | 1h | 91 | 54 | 3.31 | 24.2% [16.5%, 33.9%] | +0.203 [-0.489, +1.281] | +0.42 | +0.131 | +0.471 | **not supported** |
+| ETH | rsi_reversion | 1h | 19 | 54 | 3.31 | 47.4% [27.3%, 68.3%] | -0.309 [-0.654, +0.038] | -1.67 | -0.348 | +1.059 | **not supported** |
+| SOL | donchian | 1h | 97 | 56 | 3.32 | 24.7% [17.2%, 34.2%] | -0.157 [-0.482, +0.242] | -0.83 | -0.193 | +0.400 | **not supported** |
+| SOL | rsi_reversion | 1h | 16 | 56 | 3.32 | 56.2% [33.2%, 76.9%] | -0.177 [-0.607, +0.258] | -0.78 | -0.212 | +0.667 | **not supported** |
+| HYPE | donchian | 1h | 98 | 54 | 3.31 | 22.4% [15.3%, 31.7%] | -0.065 [-0.481, +0.545] | -0.25 | -0.125 | +0.319 | **not supported** |
+| HYPE | rsi_reversion | 1h | 18 | 54 | 3.31 | 66.7% [43.7%, 83.7%] | +0.207 [-0.255, +0.635] | +0.89 | +0.182 | +0.685 | **not supported** |
 
-Full cost-sensitivity (0/2/5/10 bps taker + 2 bps maker) and volatility regime splits are in [docs/RESULTS.md](docs/RESULTS.md).
+Full reports:
+- `1h` walk-forward, cost sensitivity & regime splits: [docs/RESULTS.md](docs/RESULTS.md)
+- Step 0 causal diagnostic (gross vs net decomposition, `ATR%` 4h/1h scaling, ETH tail reconciliation, bar-level forward returns): [docs/DIAG_STEP0.md](docs/DIAG_STEP0.md)
+- Pre-registered `4h` Baseline + `H1` causal relative funding filter (`0 / 16` supported): [docs/PREREG_4H.md](docs/PREREG_4H.md) & [docs/RESULTS_4H.md](docs/RESULTS_4H.md)
 
 ---
 
@@ -40,11 +43,13 @@ source .venv/bin/activate
 # .\.venv\Scripts\Activate.ps1
 
 pip install -e ".[dev]"
-pytest -q                                                # 158 tests (offline, ~3.3 s)
+pytest -q                                                # 171 tests (offline, ~6 s)
 python -m sauh.cli doctor                                # env, config, secret scan
 python -m sauh.cli collect --coins BTC,ETH,SOL,HYPE --intervals 1h,4h,1d
 python -m sauh.cli gaps                                  # verify 0 missing bars
 python -m sauh.cli backtest --strategy donchian --coin SOL --interval 1h
+python -m sauh.cli runs                                  # list immutable saved runs
+python -m sauh.cli compare 1 2                           # compare runs from SQLite without re-run
 python -m sauh.cli results                               # regenerates docs/RESULTS.md
 ```
 
@@ -103,8 +108,9 @@ Measured on 2026-12-13 against mainnet `/info` (`candleSnapshot` serves only the
 
 ## Verification & What Is Not Verified
 
-**Verified (158 passing tests in `pytest -q`, `ruff`, `mypy`, `sauh doctor` clean — details in [docs/QA.md](docs/QA.md)):**
+**Verified (171 passing tests in `pytest -q`, `ruff`, `mypy`, `sauh doctor` clean — details in [docs/QA.md](docs/QA.md)):**
 - Exact fee/R arithmetic, stop-before-TP, gap fills, funding sign, liquidation guard, equity conservation, no-lookahead truncation, and price scale invariance (`tests/test_backtest.py`, `tests/test_engine_phase3.py`).
+- Immutable backtest run registry (`backtest_runs`, `backtest_trades`, `backtest_equity` protected by SQLite `BEFORE UPDATE`/`DELETE` triggers) and Bonferroni multiple-testing correction (`D32`, `tests/test_backtest_registry.py`).
 - Live mainnet `/info` response shapes (`meta`, `metaAndAssetCtxs`, `candleSnapshot`, `fundingHistory`) captured in `tests/fixtures/*_2026-12-13.json`.
 - Offline fault-injection drills: mid-bar crash/restart, network outage, daily loss limit, sticky kill switch across restart, crash between entry fill and stop, duplicate `cloid`, stop-failure immediate flatten, secret redaction, stale heartbeat alert, and online SQLite `.backup()` restore.
 
@@ -140,7 +146,7 @@ See [config/sauh.example.toml](config/sauh.example.toml) and [.env.example](.env
 - Deployment templates: [deploy/sauh.service](deploy/sauh.service) (primary, hardened systemd unit), [deploy/Dockerfile](deploy/Dockerfile), and [deploy/docker-compose.yml](deploy/docker-compose.yml).
 - Online WAL-safe backup: `python -m sauh.cli backup --out /var/backups/sauh/sauh.db`.
 - Full procedures (stop, emergency `sauh flatten --confirm`, safe restart, API wallet rotation, backup restore, alert codes): [docs/RUNBOOK.md](docs/RUNBOOK.md).
-- Architecture and design decisions: [docs/DECISIONS.md](docs/DECISIONS.md), [docs/ENGINE.md](docs/ENGINE.md), [CASE_STUDY.md](CASE_STUDY.md).
+- Architecture, research, and roadmap docs: [docs/DECISIONS.md](docs/DECISIONS.md), [docs/ENGINE.md](docs/ENGINE.md), [docs/ROADMAP.md](docs/ROADMAP.md), [CASE_STUDY.md](CASE_STUDY.md).
 
 ---
 
