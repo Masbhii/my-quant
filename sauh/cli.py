@@ -29,7 +29,7 @@ from sauh.collector import (
     Collector,
     check_gaps,
 )
-from sauh.config import ALLOWED_COINS, ConfigError, parse_config
+from sauh.config import ALLOWED_COINS, ConfigError, live_allowed, parse_config
 from sauh.hl_info import (
     INTERVAL_MS,
     MAINNET_URL,
@@ -39,7 +39,9 @@ from sauh.hl_info import (
     RateLimiter,
     urllib_transport,
 )
+from sauh.journal import build_daily_report, format_daily_report_id, init_journal
 from sauh.metrics import summarize
+from sauh.paper import PaperEngine
 from sauh.store import connect, list_series
 from sauh.strategies import STRATEGIES
 from sauh.walkforward import evaluate_strategy, make_strategy_fn, render_results_markdown
@@ -598,6 +600,113 @@ def cmd_results(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_run(args: argparse.Namespace) -> int:
+    cfg_path = Path(args.config)
+    try:
+        cfg = parse_config(cfg_path.read_text(encoding="utf-8"))
+        if args.strategy not in STRATEGIES:
+            raise ConfigError(f"strategy harus salah satu dari {tuple(STRATEGIES)}")
+    except (FileNotFoundError, ConfigError) as exc:
+        if args.json:
+            print(
+                json.dumps({"ok": False, "error": {"code": "CONFIG_INVALID", "detail": str(exc)}})
+            )
+        else:
+            print(f"Konfigurasi tidak valid: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+
+    if cfg.mode == "live" and not live_allowed(cfg, os.environ):
+        msg = "mode live ditolak: butuh confirm_live=true dan SAUH_LIVE=1 (D9)"
+        if args.json:
+            print(json.dumps({"ok": False, "error": {"code": "LIVE_NOT_CONFIRMED", "detail": msg}}))
+        else:
+            print(msg, file=sys.stderr)
+        return EXIT_USAGE
+
+    if cfg.mode != "paper":
+        msg = f"mode {cfg.mode!r} memerlukan executor Fase 6 (saat ini hanya mode 'paper')"
+        if args.json:
+            print(json.dumps({"ok": False, "error": {"code": "CONFIG_INVALID", "detail": msg}}))
+        else:
+            print(msg, file=sys.stderr)
+        return EXIT_USAGE
+
+    db_path = Path(args.db)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    con = connect(str(db_path))
+    init_journal(con)
+    client: InfoClient | None = None
+    mid_fn = None
+    if not args.offline:
+        limiter = RateLimiter(DEFAULT_WEIGHT_PER_MIN)
+        transport = urllib_transport(MAINNET_URL, timeout=30.0)
+        client = InfoClient(transport, limiter=limiter)
+
+        def _fetch_mid(coin: str) -> float | None:
+            limiter.acquire(2.0)
+            mids = transport({"type": "allMids"})
+            if isinstance(mids, dict) and coin in mids:
+                return float(mids[coin])
+            return None
+
+        mid_fn = _fetch_mid
+
+    try:
+        engine = PaperEngine(con, cfg, client=client, strategy=args.strategy, mid_provider=mid_fn)
+        if args.once:
+            cyc = engine.step()
+            if args.json:
+                print(json.dumps({"ok": True, "cycle": asdict(cyc)}, indent=2))
+            else:
+                print(
+                    f"Siklus paper selesai | ekuitas=${cyc.equity:.2f} "
+                    f"posisi={cyc.open_positions} masuk={cyc.entries} keluar={cyc.exits} "
+                    f"kill_switch={'AKTIF' if cyc.killed else 'mati'}"
+                )
+        else:
+            engine.run_forever()
+    except KeyboardInterrupt:
+        print("Dihentikan oleh operator.")
+    finally:
+        con.close()
+    return EXIT_OK
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    day = args.day or datetime.now(UTC).strftime("%Y-%m-%d")
+    try:
+        datetime.strptime(day, "%Y-%m-%d")
+    except ValueError:
+        msg = f"format tanggal harus YYYY-MM-DD, didapat {day!r}"
+        if args.json:
+            print(json.dumps({"ok": False, "error": {"code": "CONFIG_INVALID", "detail": msg}}))
+        else:
+            print(msg, file=sys.stderr)
+        return EXIT_USAGE
+
+    db_path = Path(args.db)
+    if not db_path.exists():
+        msg = f"database tidak ditemukan: {db_path}"
+        if args.json:
+            print(json.dumps({"ok": False, "error": {"code": "DB_MISSING", "detail": msg}}))
+        else:
+            print(msg, file=sys.stderr)
+        return EXIT_RUNTIME
+
+    con = connect(str(db_path))
+    try:
+        init_journal(con)
+        rep = build_daily_report(con, day, mode=args.mode)
+    finally:
+        con.close()
+
+    if args.json:
+        print(json.dumps({"ok": True, "report": asdict(rep)}, indent=2))
+    else:
+        print(format_daily_report_id(rep))
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="sauh", description="Sauh: riset dan eksekusi perp Hyperliquid"
@@ -658,6 +767,22 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--db", default=str(DEFAULT_DB))
     r.add_argument("--out", default=str(REPO_ROOT / "docs" / "RESULTS.md"))
     r.set_defaults(func=cmd_results)
+
+    run_p = sub.add_parser("run", help="jalankan daemon trading (paper, testnet, atau live)")
+    run_p.add_argument("--config", required=True)
+    run_p.add_argument("--db", default=str(DEFAULT_DB))
+    run_p.add_argument("--strategy", default="donchian")
+    run_p.add_argument("--once", action="store_true", help="jalankan satu siklus lalu keluar")
+    run_p.add_argument("--offline", action="store_true", help="gunakan data DB lokal tanpa fetch")
+    run_p.add_argument("--json", action="store_true")
+    run_p.set_defaults(func=cmd_run)
+
+    rep_p = sub.add_parser("report", help="laporan harian dalam bahasa Indonesia")
+    rep_p.add_argument("--day", default=None, help="tanggal UTC YYYY-MM-DD (default hari ini)")
+    rep_p.add_argument("--mode", default="paper")
+    rep_p.add_argument("--db", default=str(DEFAULT_DB))
+    rep_p.add_argument("--json", action="store_true")
+    rep_p.set_defaults(func=cmd_report)
 
     return p
 
