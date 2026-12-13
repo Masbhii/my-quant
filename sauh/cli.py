@@ -40,7 +40,14 @@ from sauh.hl_info import (
     RateLimiter,
     urllib_transport,
 )
-from sauh.journal import build_daily_report, format_daily_report_id, init_journal
+from sauh.journal import (
+    backup_db,
+    build_daily_report,
+    compute_drift,
+    format_daily_report_id,
+    init_journal,
+    latest_heartbeat_ms,
+)
 from sauh.metrics import summarize
 from sauh.paper import PaperEngine
 from sauh.store import connect, list_series
@@ -165,9 +172,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         try:
             con = connect(str(db_path))
             try:
+                init_journal(con)
                 mode = con.execute("PRAGMA journal_mode").fetchone()[0]
                 c_rows = con.execute("SELECT COUNT(*) FROM candles").fetchone()[0]
                 f_rows = con.execute("SELECT COUNT(*) FROM funding").fetchone()[0]
+                hb_ms = latest_heartbeat_ms(con) if getattr(args, "heartbeat", False) else None
             finally:
                 con.close()
             report["db"] = {
@@ -179,6 +188,27 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             lines.append(
                 f"Database    : {db_path} (mode={mode}, candle={c_rows}, funding={f_rows})"
             )
+            if getattr(args, "heartbeat", False):
+                now_ms = int(datetime.now(UTC).timestamp() * 1000)
+                max_age = float(getattr(args, "max_heartbeat_age_s", 7200))
+                if hb_ms is None:
+                    errors.append({"code": "HEARTBEAT_STALE", "detail": "no heartbeat recorded"})
+                    lines.append("Heartbeat   : TIDAK ADA (belum pernah tercatat)")
+                else:
+                    age_s = max(0.0, (now_ms - hb_ms) / 1000.0)
+                    report["heartbeat"] = {"last_ms": hb_ms, "age_s": round(age_s, 1)}
+                    if age_s > max_age:
+                        errors.append(
+                            {
+                                "code": "HEARTBEAT_STALE",
+                                "detail": f"last heartbeat {age_s:.0f}s ago > {max_age:.0f}s",
+                            }
+                        )
+                        lines.append(
+                            f"Heartbeat   : BASI ({age_s:.0f} detik lalu > batas {max_age:.0f}s)"
+                        )
+                    else:
+                        lines.append(f"Heartbeat   : segar ({age_s:.0f} detik lalu)")
         except sqlite3.Error as exc:
             report["db"] = {"path": str(db_path), "error": str(exc)}
             errors.append({"code": "DB_ERROR", "detail": str(exc)})
@@ -186,6 +216,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     else:
         report["db"] = {"path": str(db_path), "exists": False}
         lines.append(f"Database    : belum ada ({db_path})")
+        if getattr(args, "heartbeat", False):
+            errors.append({"code": "HEARTBEAT_STALE", "detail": f"db missing: {db_path}"})
+            lines.append("Heartbeat   : GAGAL (database belum ada)")
 
     findings = scan_secrets(root)
     report["secret_findings"] = [f.__dict__ for f in findings]
@@ -815,6 +848,83 @@ def cmd_flatten(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_drift(args: argparse.Namespace) -> int:
+    try:
+        if args.strategy not in STRATEGIES:
+            raise ConfigError(f"strategy harus salah satu dari {tuple(STRATEGIES)}")
+        if args.coin not in ALLOWED_COINS:
+            raise ConfigError(f"coin harus salah satu dari {ALLOWED_COINS}")
+        if args.interval not in INTERVAL_MS:
+            raise ConfigError(f"interval harus salah satu dari {tuple(INTERVAL_MS)}")
+    except ConfigError as exc:
+        if args.json:
+            print(
+                json.dumps({"ok": False, "error": {"code": "CONFIG_INVALID", "detail": str(exc)}})
+            )
+        else:
+            print(f"Input tidak valid: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+
+    db_path = Path(args.db)
+    if not db_path.exists():
+        msg = f"database tidak ditemukan: {db_path}"
+        if args.json:
+            print(json.dumps({"ok": False, "error": {"code": "DB_MISSING", "detail": msg}}))
+        else:
+            print(msg, file=sys.stderr)
+        return EXIT_RUNTIME
+
+    con = connect(str(db_path))
+    try:
+        init_journal(con)
+        bars = bars_from_db(con, args.coin, args.interval)
+        cfg = _bt_config_for(args.coin)
+        if len(bars) > 0:
+            bt_res = run_backtest(bars, make_strategy_fn(args.strategy)(bars, {}), cfg)
+            bt_sum = summarize(bt_res, cfg.equity0)
+        else:
+            bt_sum = summarize(
+                run_backtest(bars, make_strategy_fn(args.strategy)(bars, {}), cfg), cfg.equity0
+            )
+        drift = compute_drift(
+            con,
+            mode=args.mode,
+            coin=args.coin,
+            strategy=args.strategy,
+            bt_summary=bt_sum,
+            min_trades=args.min_trades,
+        )
+    finally:
+        con.close()
+
+    if args.json:
+        print(json.dumps({"ok": True, "drift": asdict(drift)}, indent=2))
+    else:
+        print(f"Laporan Drift ({drift.mode} vs backtest) | {drift.coin} {drift.strategy}")
+        print(
+            f"  Aktual (n={drift.live_n})  : R={drift.live_mean_r:+.3f}R, "
+            f"WR={drift.live_win_rate * 100:.1f}% "
+            f"[{drift.live_win_rate_ci[0] * 100:.1f}%, {drift.live_win_rate_ci[1] * 100:.1f}%], "
+            f"fee rata2=${drift.live_avg_fee_usd:.2f}"
+        )
+        print(
+            f"  Backtest (n={drift.bt_n}): R={drift.bt_expectancy_r:+.3f}R "
+            f"[{drift.bt_expectancy_ci[0]:+.3f}, {drift.bt_expectancy_ci[1]:+.3f}]"
+        )
+        print(f"  Status          : {drift.status} — {drift.detail}")
+    return EXIT_OK
+
+
+def cmd_backup(args: argparse.Namespace) -> int:
+    src = Path(args.db)
+    if not src.exists():
+        print(f"database tidak ditemukan: {src}", file=sys.stderr)
+        return EXIT_RUNTIME
+    dst = backup_db(src, Path(args.out))
+    print(f"Backup SQLite selesai: {src} -> {dst} ({dst.stat().st_size} byte)")
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="sauh", description="Sauh: riset dan eksekusi perp Hyperliquid"
@@ -825,6 +935,8 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--config", default=str(REPO_ROOT / "config" / "sauh.example.toml"))
     d.add_argument("--db", default=str(DEFAULT_DB))
     d.add_argument("--root", default=str(REPO_ROOT), help="direktori yang dipindai")
+    d.add_argument("--heartbeat", action="store_true", help="periksa kesegaran heartbeat daemon")
+    d.add_argument("--max-heartbeat-age-s", type=float, default=7200.0)
     d.add_argument("--json", action="store_true")
     d.set_defaults(func=cmd_doctor)
 
@@ -898,6 +1010,21 @@ def build_parser() -> argparse.ArgumentParser:
     fl_p.add_argument("--confirm", action="store_true")
     fl_p.add_argument("--json", action="store_true")
     fl_p.set_defaults(func=cmd_flatten)
+
+    dr_p = sub.add_parser("drift", help="bandingkan performa aktual dengan distribusi backtest")
+    dr_p.add_argument("--mode", default="paper")
+    dr_p.add_argument("--strategy", default="donchian")
+    dr_p.add_argument("--coin", default="SOL")
+    dr_p.add_argument("--interval", default="1h")
+    dr_p.add_argument("--min-trades", type=int, default=20)
+    dr_p.add_argument("--db", default=str(DEFAULT_DB))
+    dr_p.add_argument("--json", action="store_true")
+    dr_p.set_defaults(func=cmd_drift)
+
+    bk_p = sub.add_parser("backup", help="salin database SQLite secara aman (.backup API)")
+    bk_p.add_argument("--db", default=str(DEFAULT_DB))
+    bk_p.add_argument("--out", required=True)
+    bk_p.set_defaults(func=cmd_backup)
 
     return p
 

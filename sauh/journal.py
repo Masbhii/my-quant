@@ -9,8 +9,9 @@ from __future__ import annotations
 import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 
-from .metrics import wilson_interval
+from .metrics import Summary, wilson_interval
 from .sizing import DAY_MS
 
 JOURNAL_SCHEMA = """
@@ -427,3 +428,100 @@ def format_daily_report_id(rep: DailyReport) -> str:
     lines.append(f"  Kill switch         : {'AKTIF (terkunci)' if rep.killed else 'tidak aktif'}")
     lines.append(f"  Kejadian            : {rep.events if rep.events else 'tidak ada'}")
     return "\n".join(lines)
+
+
+def backup_db(src_path: str | Path, dest_path: str | Path) -> Path:
+    """Online atomic SQLite backup using the stdlib `.backup()` API (safe under WAL mode)."""
+    src = Path(src_path)
+    dst = Path(dest_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    src_con = sqlite3.connect(str(src))
+    dst_con = sqlite3.connect(str(dst))
+    try:
+        src_con.backup(dst_con)
+    finally:
+        dst_con.close()
+        src_con.close()
+    return dst
+
+
+@dataclass(frozen=True)
+class DriftReport:
+    mode: str
+    coin: str
+    strategy: str
+    live_n: int
+    min_trades: int
+    live_win_rate: float
+    live_win_rate_ci: tuple[float, float]
+    live_mean_r: float
+    live_avg_fee_usd: float
+    bt_n: int
+    bt_win_rate_ci: tuple[float, float]
+    bt_expectancy_r: float
+    bt_expectancy_ci: tuple[float, float]
+    status: str  # INSUFFICIENT_DATA | WITHIN_INTERVAL | DRIFT_DETECTED
+    detail: str
+
+
+def compute_drift(
+    con: sqlite3.Connection,
+    *,
+    mode: str,
+    coin: str,
+    strategy: str,
+    bt_summary: Summary,
+    min_trades: int = 20,
+) -> DriftReport:
+    """Compare live/paper/testnet closed fills against backtest confidence intervals."""
+    rows = con.execute(
+        "SELECT pnl_usd, r_mult, fee_usd FROM fills "
+        "WHERE mode=? AND coin=? AND pnl_usd IS NOT NULL ORDER BY id",
+        (mode, coin),
+    ).fetchall()
+    n = len(rows)
+    wins = sum(1 for r in rows if float(r[0]) > 0)
+    mean_r = sum(float(r[1]) for r in rows) / n if n > 0 else 0.0
+    avg_fee = sum(float(r[2]) for r in rows) / n if n > 0 else 0.0
+    wr = wins / n if n > 0 else 0.0
+    wr_ci = wilson_interval(wins, n)
+
+    if n < min_trades:
+        status = "INSUFFICIENT_DATA"
+        detail = f"hanya {n} transaksi tutup (butuh minimal {min_trades} untuk uji drift)"
+    else:
+        reasons: list[str] = []
+        if bt_summary.trades > 0 and mean_r < bt_summary.expectancy_ci[0]:
+            reasons.append(
+                f"rata-rata R ({mean_r:+.3f}) di bawah batas bawah CI backtest "
+                f"({bt_summary.expectancy_ci[0]:+.3f})"
+            )
+        if bt_summary.trades > 0 and wr_ci[1] < bt_summary.win_rate_ci[0]:
+            reasons.append(
+                f"CI win rate atas ({wr_ci[1] * 100:.1f}%) di bawah CI bawah backtest "
+                f"({bt_summary.win_rate_ci[0] * 100:.1f}%)"
+            )
+        if reasons:
+            status = "DRIFT_DETECTED"
+            detail = "; ".join(reasons)
+        else:
+            status = "WITHIN_INTERVAL"
+            detail = "performa aktual berada dalam interval kepercayaan backtest"
+
+    return DriftReport(
+        mode=mode,
+        coin=coin,
+        strategy=strategy,
+        live_n=n,
+        min_trades=min_trades,
+        live_win_rate=wr,
+        live_win_rate_ci=wr_ci,
+        live_mean_r=mean_r,
+        live_avg_fee_usd=avg_fee,
+        bt_n=bt_summary.trades,
+        bt_win_rate_ci=bt_summary.win_rate_ci,
+        bt_expectancy_r=bt_summary.expectancy_r,
+        bt_expectancy_ci=bt_summary.expectancy_ci,
+        status=status,
+        detail=detail,
+    )
