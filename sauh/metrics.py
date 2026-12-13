@@ -96,3 +96,47 @@ def summarize(res: BtResult, equity0: float) -> Summary:
         funding_usd=float(sum(t.funding for t in tr)),
         losing_streak=longest_losing_streak(tr),
     )
+
+
+def summarize_trades(
+    trades: list[Trade], equity0: float, total_bars: int = 0, seed: int = 7
+) -> Summary:
+    """Summarize a list of trades (e.g. stitched OOS folds or a regime subset)."""
+    r = np.array([t.r for t in trades], dtype=float)
+    pnl = np.array([t.pnl for t in trades], dtype=float)
+    wins = int((pnl > 0).sum())
+    gp, gl = pnl[pnl > 0].sum(), -pnl[pnl < 0].sum()
+    pf = float("inf") if gl == 0 and gp > 0 else (float(gp / gl) if gl > 0 else 0.0)
+    eq = np.concatenate(([equity0], equity0 + np.cumsum(pnl))) if len(pnl) else np.array([equity0])
+    bars_in = sum(max(1, t.exit_i - t.entry_i + 1) for t in trades)
+    return Summary(
+        trades=len(trades),
+        win_rate=wins / len(trades) if trades else 0.0,
+        win_rate_ci=wilson_interval(wins, len(trades)),
+        expectancy_r=float(r.mean()) if len(r) else 0.0,
+        expectancy_ci=bootstrap_mean_ci(r, seed=seed),
+        t_stat=t_stat(r),
+        profit_factor=pf,
+        max_drawdown_pct=max_drawdown_pct(eq),
+        total_return_pct=(float(eq[-1]) / equity0 - 1) * 100.0,
+        exposure_pct=(bars_in / total_bars * 100.0) if total_bars > 0 else 0.0,
+        fees_usd=float(sum(t.fees for t in trades)),
+        funding_usd=float(sum(t.funding for t in trades)),
+        losing_streak=longest_losing_streak(trades),
+    )
+
+
+def evaluate_verdict(summary: Summary, expectancy_at_5bps: float, coin_flip_p95: float) -> str:
+    """Mechanical Phase 4 verdict rule (D19). No editorializing past this rule."""
+    ci_lo = summary.expectancy_ci[0]
+    passed = (
+        summary.trades > 0
+        and math.isfinite(ci_lo)
+        and ci_lo > 0.0
+        and summary.t_stat > 2.0
+        and math.isfinite(expectancy_at_5bps)
+        and expectancy_at_5bps > 0.0
+        and math.isfinite(coin_flip_p95)
+        and summary.expectancy_r > coin_flip_p95
+    )
+    return "edge supported" if passed else "not supported"

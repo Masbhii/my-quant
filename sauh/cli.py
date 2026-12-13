@@ -7,17 +7,21 @@ Operator-facing text is Indonesian; machine output (``--json``) uses stable Engl
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
+import math
 import os
 import platform
 import re
 import sqlite3
 import sys
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
+from sauh.backtest import BtConfig, bars_from_db, run_backtest
 from sauh.collector import (
     DEFAULT_FUNDING_DAYS,
     DEFAULT_WEIGHT_PER_MIN,
@@ -35,7 +39,18 @@ from sauh.hl_info import (
     RateLimiter,
     urllib_transport,
 )
+from sauh.metrics import summarize
 from sauh.store import connect, list_series
+from sauh.strategies import STRATEGIES
+from sauh.walkforward import evaluate_strategy, make_strategy_fn, render_results_markdown
+
+# Verified live mainnet meta (2026-12-13, F11): (sz_decimals, exchange_max_leverage).
+COIN_META: dict[str, tuple[int, int]] = {
+    "BTC": (5, 40),
+    "ETH": (4, 25),
+    "SOL": (2, 20),
+    "HYPE": (2, 10),
+}
 
 EXIT_OK = 0
 EXIT_RUNTIME = 1
@@ -332,6 +347,257 @@ def cmd_gaps(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _parse_params(raw: str | None, strategy: str) -> dict[str, Any]:
+    if not raw:
+        return {}
+    sig = inspect.signature(STRATEGIES[strategy])
+    allowed = {k: v for k, v in sig.parameters.items() if k != "bars"}
+    out: dict[str, Any] = {}
+    for pair in raw.split(","):
+        if "=" not in pair:
+            raise ConfigError(f"format parameter salah (harus k=v): {pair!r}")
+        k, v = (x.strip() for x in pair.split("=", 1))
+        if k not in allowed:
+            raise ConfigError(f"parameter tidak dikenal untuk {strategy}: {k!r}")
+        default = allowed[k].default
+        try:
+            if isinstance(default, int) and not isinstance(default, bool):
+                out[k] = int(v)
+            elif isinstance(default, float):
+                val = float(v)
+                if not math.isfinite(val):
+                    raise ValueError("non-finite")
+                out[k] = val
+            else:
+                out[k] = v
+        except ValueError as exc:
+            raise ConfigError(f"nilai tidak valid untuk {k}={v!r}") from exc
+    return out
+
+
+def _bt_config_for(coin: str) -> BtConfig:
+    sz_dec, ex_lev = COIN_META[coin]
+    return BtConfig(sz_decimals=sz_dec, exchange_max_leverage=ex_lev)
+
+
+def cmd_backtest(args: argparse.Namespace) -> int:
+    try:
+        if args.strategy not in STRATEGIES:
+            raise ConfigError(f"strategy harus salah satu dari {tuple(STRATEGIES)}")
+        if args.coin not in ALLOWED_COINS:
+            raise ConfigError(f"coin harus salah satu dari {ALLOWED_COINS}")
+        if args.interval not in INTERVAL_MS:
+            raise ConfigError(f"interval harus salah satu dari {tuple(INTERVAL_MS)}")
+        params = _parse_params(args.params, args.strategy)
+    except ConfigError as exc:
+        if args.json:
+            print(
+                json.dumps({"ok": False, "error": {"code": "CONFIG_INVALID", "detail": str(exc)}})
+            )
+        else:
+            print(f"Input tidak valid: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+
+    db_path = Path(args.db)
+    if not db_path.exists():
+        msg = f"database tidak ditemukan: {db_path}"
+        if args.json:
+            print(json.dumps({"ok": False, "error": {"code": "DB_MISSING", "detail": msg}}))
+        else:
+            print(msg, file=sys.stderr)
+        return EXIT_RUNTIME
+
+    con = connect(str(db_path))
+    try:
+        bars = bars_from_db(con, args.coin, args.interval)
+    finally:
+        con.close()
+    if len(bars) == 0:
+        msg = f"tidak ada data candle untuk {args.coin} {args.interval}"
+        if args.json:
+            print(json.dumps({"ok": False, "error": {"code": "DATA_STALE", "detail": msg}}))
+        else:
+            print(msg, file=sys.stderr)
+        return EXIT_RUNTIME
+
+    cfg = _bt_config_for(args.coin)
+    sig = make_strategy_fn(args.strategy)(bars, params)
+    res = run_backtest(bars, sig, cfg)
+    s = summarize(res, cfg.equity0)
+    fee_pct_eq = s.fees_usd / cfg.equity0 * 100.0
+    fund_pct_eq = s.funding_usd / cfg.equity0 * 100.0
+
+    if args.json:
+        payload = {
+            "ok": True,
+            "coin": args.coin,
+            "strategy": args.strategy,
+            "interval": args.interval,
+            "bars": len(bars),
+            "params": params,
+            "rejected": res.rejected,
+            "summary": s.as_dict(),
+        }
+        print(json.dumps(payload, indent=2))
+    else:
+        pf_str = "inf" if math.isinf(s.profit_factor) else f"{s.profit_factor:.2f}"
+        ci_str = (
+            f"[{s.expectancy_ci[0]:+.3f}, {s.expectancy_ci[1]:+.3f}]" if s.trades > 0 else "[n/a]"
+        )
+        print(f"Backtest {args.strategy} | {args.coin} {args.interval} ({len(bars)} bar)")
+        print(f"  Transaksi (n)   : {s.trades}")
+        print(
+            f"  Win rate        : {s.win_rate * 100:.1f}% "
+            f"(95% Wilson [{s.win_rate_ci[0] * 100:.1f}%, {s.win_rate_ci[1] * 100:.1f}%])"
+        )
+        print(f"  Ekspektansi (R) : {s.expectancy_r:+.3f}R (95% boot {ci_str})")
+        print(f"  t-stat          : {s.t_stat:+.2f}")
+        print(f"  Profit factor   : {pf_str}")
+        print(f"  Max drawdown    : {s.max_drawdown_pct:.2f}%")
+        print(f"  Return total    : {s.total_return_pct:+.2f}%")
+        print(f"  Eksposur pasar  : {s.exposure_pct:.1f}%")
+        print(
+            f"  Biaya / Funding : fee ${s.fees_usd:.2f} ({fee_pct_eq:.2f}% ekuitas), "
+            f"funding ${s.funding_usd:.2f} ({fund_pct_eq:.2f}% ekuitas)"
+        )
+        print(f"  Streak rugi maks: {s.losing_streak}")
+    return EXIT_OK
+
+
+def cmd_walkforward(args: argparse.Namespace) -> int:
+    try:
+        if args.strategy not in STRATEGIES:
+            raise ConfigError(f"strategy harus salah satu dari {tuple(STRATEGIES)}")
+        if args.coin not in ALLOWED_COINS:
+            raise ConfigError(f"coin harus salah satu dari {ALLOWED_COINS}")
+        if args.interval not in INTERVAL_MS:
+            raise ConfigError(f"interval harus salah satu dari {tuple(INTERVAL_MS)}")
+    except ConfigError as exc:
+        if args.json:
+            print(
+                json.dumps({"ok": False, "error": {"code": "CONFIG_INVALID", "detail": str(exc)}})
+            )
+        else:
+            print(f"Input tidak valid: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+
+    db_path = Path(args.db)
+    if not db_path.exists():
+        msg = f"database tidak ditemukan: {db_path}"
+        if args.json:
+            print(json.dumps({"ok": False, "error": {"code": "DB_MISSING", "detail": msg}}))
+        else:
+            print(msg, file=sys.stderr)
+        return EXIT_RUNTIME
+
+    con = connect(str(db_path))
+    try:
+        bars = bars_from_db(con, args.coin, args.interval)
+    finally:
+        con.close()
+
+    try:
+        rep = evaluate_strategy(
+            bars,
+            coin=args.coin,
+            strategy=args.strategy,
+            interval=args.interval,
+            cfg=_bt_config_for(args.coin),
+            train=args.train,
+            test=args.test,
+            embargo=args.embargo,
+            seed=args.seed,
+        )
+    except ValueError as exc:
+        if args.json:
+            print(
+                json.dumps({"ok": False, "error": {"code": "CONFIG_INVALID", "detail": str(exc)}})
+            )
+        else:
+            print(f"Parameter walk-forward tidak valid: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+
+    if args.json:
+        print(json.dumps({"ok": True, "report": asdict(rep)}, indent=2))
+    else:
+        s = rep.oos_summary
+        e5 = next(c.expectancy_r for c in rep.costs if c.label == "taker_5bps")
+        ci_str = (
+            f"[{s.expectancy_ci[0]:+.3f}, {s.expectancy_ci[1]:+.3f}]" if s.trades > 0 else "[n/a]"
+        )
+        print(
+            f"Walk-forward {rep.strategy} | {rep.coin} {rep.interval} "
+            f"({rep.n_folds} fold, {rep.oos_bars} bar OOS, grid={rep.grid_size})"
+        )
+        print(f"  Transaksi OOS (n) : {s.trades}")
+        print(
+            f"  Win rate OOS      : {s.win_rate * 100:.1f}% "
+            f"(95% Wilson [{s.win_rate_ci[0] * 100:.1f}%, {s.win_rate_ci[1] * 100:.1f}%])"
+        )
+        print(
+            f"  Ekspektansi OOS   : {s.expectancy_r:+.3f}R (95% boot {ci_str}), t={s.t_stat:+.2f}"
+        )
+        print(f"  Sensitivitas 5bps : {e5:+.3f}R")
+        print(
+            f"  Baseline          : B&H {rep.buy_hold_pct:+.1f}%, "
+            f"coin-flip p95={rep.coin_flip.p95_r:+.3f}R (n_reps={rep.coin_flip.n_reps})"
+        )
+        print(f"  Putusan (verdict) : {rep.verdict}")
+    return EXIT_OK
+
+
+def cmd_results(args: argparse.Namespace) -> int:
+    if args.interval not in INTERVAL_MS:
+        print(f"interval harus salah satu dari {tuple(INTERVAL_MS)}", file=sys.stderr)
+        return EXIT_USAGE
+    db_path = Path(args.db)
+    if not db_path.exists():
+        print(f"database tidak ditemukan: {db_path}", file=sys.stderr)
+        return EXIT_RUNTIME
+
+    con = connect(str(db_path))
+    reports = []
+    try:
+        for coin in ALLOWED_COINS:
+            bars = bars_from_db(con, coin, args.interval)
+            if len(bars) == 0:
+                continue
+            cfg = _bt_config_for(coin)
+            for strategy in ("donchian", "rsi_reversion"):
+                rep = evaluate_strategy(
+                    bars,
+                    coin=coin,
+                    strategy=strategy,
+                    interval=args.interval,
+                    cfg=cfg,
+                    train=args.train,
+                    test=args.test,
+                    embargo=args.embargo,
+                    seed=args.seed,
+                )
+                reports.append(rep)
+    except ValueError as exc:
+        print(f"Gagal membuat laporan: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    finally:
+        con.close()
+
+    md = render_results_markdown(
+        reports,
+        interval=args.interval,
+        train=args.train,
+        test=args.test,
+        embargo=args.embargo,
+        seed=args.seed,
+    )
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(md, encoding="utf-8", newline="\n")
+    supported = sum(1 for r in reports if r.verdict == "edge supported")
+    print(f"Laporan ditulis ke {out_path} ({len(reports)} evaluasi, edge supported={supported})")
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="sauh", description="Sauh: riset dan eksekusi perp Hyperliquid"
@@ -361,6 +627,37 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--interval", default=None)
     g.add_argument("--json", action="store_true")
     g.set_defaults(func=cmd_gaps)
+
+    b = sub.add_parser("backtest", help="jalankan satu backtest dengan ringkasan statistik")
+    b.add_argument("--strategy", required=True)
+    b.add_argument("--coin", required=True)
+    b.add_argument("--interval", default="1h")
+    b.add_argument("--params", default=None, help="contoh: entry_n=20,exit_n=10,atr_mult=2.0")
+    b.add_argument("--db", default=str(DEFAULT_DB))
+    b.add_argument("--json", action="store_true")
+    b.set_defaults(func=cmd_backtest)
+
+    w = sub.add_parser("walkforward", help="evaluasi out-of-sample walk-forward dengan embargo")
+    w.add_argument("--strategy", required=True)
+    w.add_argument("--coin", required=True)
+    w.add_argument("--interval", default="1h")
+    w.add_argument("--train", type=int, default=1500)
+    w.add_argument("--test", type=int, default=500)
+    w.add_argument("--embargo", type=int, default=48)
+    w.add_argument("--seed", type=int, default=7)
+    w.add_argument("--db", default=str(DEFAULT_DB))
+    w.add_argument("--json", action="store_true")
+    w.set_defaults(func=cmd_walkforward)
+
+    r = sub.add_parser("results", help="hasilkan docs/RESULTS.md secara deterministik")
+    r.add_argument("--interval", default="1h")
+    r.add_argument("--train", type=int, default=1500)
+    r.add_argument("--test", type=int, default=500)
+    r.add_argument("--embargo", type=int, default=48)
+    r.add_argument("--seed", type=int, default=7)
+    r.add_argument("--db", default=str(DEFAULT_DB))
+    r.add_argument("--out", default=str(REPO_ROOT / "docs" / "RESULTS.md"))
+    r.set_defaults(func=cmd_results)
 
     return p
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import itertools
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -99,7 +99,10 @@ def rsi_reversion(
     return Signals(side, stop, r0 > 50.0, r0 < 50.0, max_hold=max_hold)
 
 
-STRATEGIES = {"donchian": donchian_breakout, "rsi_reversion": rsi_reversion}
+STRATEGIES: dict[str, Callable[..., Signals]] = {
+    "donchian": donchian_breakout,
+    "rsi_reversion": rsi_reversion,
+}
 
 
 def param_grid(spec: dict[str, list[Any]]) -> Iterator[dict[str, Any]]:
