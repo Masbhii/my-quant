@@ -142,6 +142,14 @@ covering 3,500 bars); `embargo` is enforced to be at least the longest allowed h
 (`48` bars). The coin-flip baseline runs 200 seeded repetitions (`seed=7`) on the OOS span with
 matched entry frequency, 50/50 direction, and identical ATR stop and exit rules.
 
+## D30. Append-only journal state reconstruction and sticky kill switch (`journal.py`, `paper.py`)
+All five operational tables (`orders`, `fills`, `positions`, `equity_snapshots`, `events`) are
+strictly append-only. On startup, `PaperEngine` reconstructs open positions from the latest row
+per coin in `positions` where `status='OPEN'`, restores `cash`, `peak`, `day_start_equity` and
+`killed` from the latest `equity_snapshots` row (keeping the drawdown kill switch sticky across
+process restarts), and skips any `(coin, bar_t)` already marked `BAR_PROCESSED` in `events` so a
+mid-bar crash and restart never duplicates an entry.
+
 ---
 
 ## Verified external facts (re-verification of Appendix D)
