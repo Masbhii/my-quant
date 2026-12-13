@@ -43,3 +43,15 @@ Every number in this document was measured directly on the development machine (
 | Network timeout -> query by `cloid` before retry | 2026-12-13 | `tests/test_executor.py::test_timeout_queries_by_cloid_and_rejected_order_is_logged` | Logged `TIMEOUT_QUERIED_CLOID`, recovered fill, placed verified stop |
 | Two-key live gate (D9) + SDK isolation | 2026-12-13 | `tests/test_executor.py::test_live_gate_d9_refuses_without_both_keys`, `test_only_executor_imports_hyperliquid_sdk` | `Executor` refused live without both `confirm_live=True` and `SAUH_LIVE=1`; only `sauh/executor.py` imports `hyperliquid` |
 | 14-day live testnet run & slippage distribution | Pending | Operator testnet API wallet on host | Not yet run (requires operator's testnet wallet). **Live trading remains disabled** because Phase 4 verdict is `not supported` across all 8 pairs |
+
+---
+
+## 4. Drills (Phase 7 — Operations & Monitoring)
+
+| Drill | Date (UTC) | Method | Observed result |
+|---|---|---|---|
+| Structured JSON log secret redaction | 2026-12-13 | `tests/test_ops_phase7.py::test_json_logger_redacts_secrets_in_message_and_exception` | 64-hex key, Telegram token, and custom secret masked in both log message and exception traceback |
+| Telegram notifier failure isolation | 2026-12-13 | `tests/test_ops_phase7.py::test_telegram_notifier_off_by_default_and_never_crashes` | Off by default when unset; transport `OSError` caught, logged redacted (no token leak), never raised |
+| Heartbeat stale alert (`sauh doctor --heartbeat`) | 2026-12-13 | `tests/test_ops_phase7.py::test_heartbeat_stale_alert_drill` + live CLI `sauh doctor --heartbeat` | Fresh heartbeat (1,202 s) passed OK; 3-hour stale heartbeat failed with exit 1 and `HEARTBEAT_STALE` |
+| Online SQLite `.backup()` & restore drill | 2026-12-13 | `tests/test_ops_phase7.py::test_sqlite_online_backup_and_restore_drill` + live CLI `sauh backup` on `data/sauh.db` | Backed up 4,382,720 bytes (`47,061` candles, `20,164` funding); `PRAGMA integrity_check` = `ok`; restore after delete preserved all rows |
+| Drift detection (`sauh drift`) | 2026-12-13 | `tests/test_ops_phase7.py::test_drift_detection_statuses` + live CLI `sauh drift` | Reported `INSUFFICIENT_DATA` at `n=0` and `DRIFT_DETECTED` when mean R fell below backtest CI |
