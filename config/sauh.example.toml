@@ -1,0 +1,15 @@
+[run]
+mode = "paper"            # backtest | paper | testnet | live  (live also needs confirm_live and SAUH_LIVE=1)
+coins = ["BTC", "ETH", "SOL", "HYPE"]
+interval = "1h"
+equity0 = 200.0
+confirm_live = false
+
+[risk]
+risk_pct = 1.0            # percent of equity risked per trade (hard cap 2)
+max_leverage = 3.0        # hard cap 5
+
+[limits]
+max_open_positions = 2
+daily_loss_pct = 3.0
+max_drawdown_pct = 15.0   # sticky kill switch
