@@ -109,3 +109,67 @@ def param_grid(spec: dict[str, list[Any]]) -> Iterator[dict[str, Any]]:
     keys = sorted(spec)
     for combo in itertools.product(*(spec[k] for k in keys)):
         yield dict(zip(keys, combo, strict=True))
+
+
+def apply_h1_funding_filter(
+    bars: Bars, sig: Signals, sum_bars: int = 6, roll_bars: int = 540
+) -> tuple[Signals, dict[str, float]]:
+    """Pre-registered H1 causal symmetric relative funding filter (docs/PREREG_4H.md).
+
+    Uses only funding with timestamp <= bar.close_t (already aligned in `bars.funding`, D2).
+    - `funding_24h[i]` = sum of `bars.funding[i - sum_bars + 1 : i + 1]` (6 bars of 4h = 24h).
+    - Causal rolling quartiles `q25[i]`, `q75[i]` over trailing `roll_bars` (540 bars = 90d).
+    - LONG allowed iff `funding_24h[i] < q75[i]`; SHORT allowed iff `funding_24h[i] > q25[i]`.
+    Returns `(filtered_signals, filter_stats)`.
+    """
+    n = len(bars)
+    f24 = np.full(n, np.nan, dtype=np.float64)
+    if n >= sum_bars:
+        csum = np.concatenate(([0.0], np.cumsum(bars.funding)))
+        f24[sum_bars - 1 :] = csum[sum_bars:] - csum[:-sum_bars]
+
+    q25 = np.full(n, np.nan, dtype=np.float64)
+    q75 = np.full(n, np.nan, dtype=np.float64)
+    start = sum_bars - 1 + roll_bars - 1
+    for i in range(start, n):
+        win = f24[i - roll_bars + 1 : i + 1]
+        q25[i] = float(np.quantile(win, 0.25))
+        q75[i] = float(np.quantile(win, 0.75))
+
+    allow_long = ~np.isnan(q75) & (f24 < q75)
+    allow_short = ~np.isnan(q25) & (f24 > q25)
+
+    orig_side = sig.side
+    new_side = np.where(
+        (orig_side == 1) & allow_long,
+        1,
+        np.where((orig_side == -1) & allow_short, -1, 0),
+    ).astype(np.int8)
+    new_stop = np.where(new_side != 0, sig.stop_dist, 0.0)
+
+    # Filter stats measured only on post-warmup bars where the filter is active
+    valid = ~np.isnan(q75)
+    base_all = int((orig_side[valid] != 0).sum())
+    kept_all = int((new_side[valid] != 0).sum())
+    base_l = int((orig_side[valid] == 1).sum())
+    kept_l = int((new_side[valid] == 1).sum())
+    base_s = int((orig_side[valid] == -1).sum())
+    kept_s = int((new_side[valid] == -1).sum())
+    stats = {
+        "baseline_entries": float(base_all),
+        "kept_entries": float(kept_all),
+        "filtered_pct": (1.0 - kept_all / base_all) * 100.0 if base_all > 0 else 0.0,
+        "long_filtered_pct": (1.0 - kept_l / base_l) * 100.0 if base_l > 0 else 0.0,
+        "short_filtered_pct": (1.0 - kept_s / base_s) * 100.0 if base_s > 0 else 0.0,
+    }
+    return (
+        Signals(
+            new_side,
+            new_stop,
+            sig.exit_long,
+            sig.exit_short,
+            max_hold=sig.max_hold,
+            tp_r=sig.tp_r,
+        ),
+        stats,
+    )
