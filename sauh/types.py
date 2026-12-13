@@ -37,3 +37,4 @@ class AssetMeta:
     sz_decimals: int
     max_leverage: int
     only_isolated: bool = False
+    margin_table_id: int = 0
