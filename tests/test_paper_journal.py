@@ -22,6 +22,7 @@ from sauh.journal import (
     load_open_positions,
     record_equity,
 )
+from sauh.notify import TelegramNotifier
 from sauh.paper import PaperEngine
 from sauh.store import connect, upsert_candles
 from sauh.types import Candle
@@ -229,3 +230,32 @@ def test_daily_report_indonesian_and_cli_live_gate(
     rc = main(["run", "--config", str(live_cfg), "--db", str(db), "--once", "--json"])
     assert rc == EXIT_USAGE
     assert json.loads(capsys.readouterr().out)["error"]["code"] == "LIVE_NOT_CONFIRMED"
+
+
+def test_paper_engine_emits_telegram_alerts_on_entry_and_exit(tmp_path: Path) -> None:
+    db = tmp_path / "tg_paper.db"
+    con = connect(str(db))
+    last_t = _seed_breakout_bars(con, "SOL")
+    now = last_t + HOUR_MS + 5_000
+    sent: list[str] = []
+    notifier = TelegramNotifier(
+        env={"TELEGRAM_BOT_TOKEN": "123456789:AaBbCcDdEeFfGgHhIiJjKkLl", "TELEGRAM_CHAT_ID": "42"},
+        transport=lambda _u, p: sent.append(str(p["text"])),
+    )
+    cfg = Config(mode="paper", coins=("SOL",), interval="1h", equity0=200.0)
+    eng = PaperEngine(
+        con, cfg, strategy="donchian", mid_provider=lambda c: 130.0, notifier=notifier
+    )
+    eng.step(now_ms=now)
+
+    next_t = last_t + HOUR_MS
+    upsert_candles(
+        con,
+        [Candle("SOL", "1h", next_t, next_t + HOUR_MS - 1, 130.0, 131.0, 110.0, 115.0, 100.0, 30)],
+    )
+    eng.step(now_ms=next_t + HOUR_MS + 5_000)
+    con.close()
+
+    assert len(sent) == 2
+    assert "MASUK LONG SOL" in sent[0]
+    assert "KELUAR LONG SOL" in sent[1]

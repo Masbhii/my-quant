@@ -30,6 +30,13 @@ from .journal import (
     record_order,
     record_position,
 )
+from .notify import (
+    TelegramNotifier,
+    fmt_entry,
+    fmt_exit,
+    fmt_kill_switch,
+    fmt_stale_data,
+)
 from .rules import liquidation_price, maintenance_margin_rate
 from .sizing import DAY_MS, RiskGuard, RiskLimits, position_size
 from .store import find_gaps
@@ -94,6 +101,7 @@ class PaperEngine:
         taker_fee: float = 0.00045,
         min_notional: float = 10.0,
         mid_provider: Callable[[str], float | None] | None = None,
+        notifier: TelegramNotifier | None = None,
         clock_ms: Callable[[], int] = lambda: int(time.time() * 1000),
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -109,6 +117,7 @@ class PaperEngine:
         self.taker_fee = taker_fee
         self.min_notional = min_notional
         self._mid = mid_provider
+        self._notify = notifier if notifier is not None else TelegramNotifier()
         self._clock = clock_ms
         self._sleep = sleep_fn
 
@@ -205,6 +214,7 @@ class PaperEngine:
             status="CLOSED",
         )
         del self.positions[pos.coin]
+        self._notify.send(fmt_exit(pos.coin, pos.side, r_mult, pnl, reason, self.mode))
 
     def step(self, now_ms: int | None = None) -> CycleSummary:
         """Execute one bar-close cycle across all configured coins."""
@@ -241,6 +251,7 @@ class PaperEngine:
                 record_event(
                     self.con, ts_ms=ts, mode=self.mode, kind=code, coin=coin, detail=detail
                 )
+                self._notify.send(fmt_stale_data(coin, code, detail, self.mode))
                 skipped.append(coin)
                 continue
 
@@ -402,6 +413,9 @@ class PaperEngine:
                             entry_bar_t=bar_t,
                             status="OPEN",
                         )
+                        self._notify.send(
+                            fmt_entry(coin, side, sz.size, entry_px, stop_px, self.mode)
+                        )
                         entries += 1
 
             mark_bar_processed(self.con, ts, self.mode, coin, bar_t)
@@ -411,6 +425,11 @@ class PaperEngine:
         equity = self.cash + unr
         self.guard.on_equity(ts, equity)
         if self.guard.killed and not was_killed:
+            dd_pct = (
+                (self.guard.peak - equity) / self.guard.peak * 100.0
+                if self.guard.peak > 0
+                else self.cfg.max_drawdown_pct
+            )
             record_event(
                 self.con,
                 ts_ms=ts,
@@ -419,6 +438,7 @@ class PaperEngine:
                 detail=f"drawdown >= {self.cfg.max_drawdown_pct}% "
                 f"(peak={self.guard.peak:.2f}, equity={equity:.2f})",
             )
+            self._notify.send(fmt_kill_switch(dd_pct, self.guard.peak, equity, self.mode))
         record_equity(
             self.con,
             ts_ms=ts,
